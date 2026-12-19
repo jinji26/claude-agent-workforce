@@ -18,9 +18,13 @@ combines their results. Subagents do not spawn other subagents.
 | `tester` | Writes and runs tests | Yes |
 | `docs-writer` | Keeps docs in step with changes | Yes |
 
-## Default workflow
+## Workflow
 
-1. `planner` produces a plan; confirm it with the user if the scope is large.
+The main session is the coordinator. It hands work to the subagents in
+`.claude/agents` and combines their results. Subagents do not spawn other
+subagents.
+
+1. `planner` produces a plan; confirm it with me if the scope is large.
 2. `implementer` works through the plan one step at a time.
 3. `tester` adds or runs tests for the change.
 4. `reviewer` reviews the diff; fix confirmed findings, then re-review.
@@ -30,7 +34,10 @@ Small, single-file tasks can skip straight to step 2.
 
 ## Rules
 
-- This repository is public: never commit secrets, tokens or private data.
-- Never disable or skip tests to get a green run.
+- This repository is public: never commit secrets, API keys, tokens, private
+  data or the `.env` file.
+- Never disable or skip tests to get a passing run.
+- I am not a developer: explain what you're doing in plain language and tell
+  me exactly what to click or type when you need me.
 - Keep each agent file focused on one role; add a new agent rather than
   overloading an existing one.
