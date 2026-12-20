@@ -1,0 +1,168 @@
+"""Builds small test files (STL, 3MF, G-code) into a folder. Nothing here is real user data."""
+
+import base64
+import os
+import struct
+import zipfile
+import zlib
+
+
+def tiny_png(color=(0, 150, 136)):
+    """A real 1x1 PNG."""
+    def chunk(kind, data):
+        c = struct.pack(">I", len(data)) + kind + data
+        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"\x00" + bytes(color)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def _tris(n):
+    """n distinct triangles as ((x,y,z),(x,y,z),(x,y,z))."""
+    out = []
+    for i in range(n):
+        out.append(((i, 0.0, 0.0), (i + 1.0, 0.0, 0.0), (i, 1.0, 0.5 * i)))
+    return out
+
+
+def binary_stl(n=12, header=b"binary test stl", trailing=b""):
+    head = header[:80].ljust(80, b"\x00")
+    body = bytearray(head + struct.pack("<I", n))
+    for a, b, c in _tris(n):
+        body += struct.pack("<3f", 0.0, 0.0, 1.0)
+        for v in (a, b, c):
+            body += struct.pack("<3f", *v)
+        body += b"\x00\x00"
+    return bytes(body) + trailing
+
+
+def ascii_stl(n=5):
+    lines = ["solid test"]
+    for a, b, c in _tris(n):
+        lines.append("  facet normal 0 0 1")
+        lines.append("    outer loop")
+        for v in (a, b, c):
+            lines.append("      vertex %g %g %g" % v)
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    lines.append("endsolid test")
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+CT = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+      '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+      '<Default Extension="png" ContentType="image/png"/></Types>')
+RELS = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+        'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+NS_P = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+
+
+def _mesh_xml(oid, n):
+    vs, ts = [], []
+    for i, (a, b, c) in enumerate(_tris(n)):
+        for v in (a, b, c):
+            vs.append('<vertex x="%g" y="%g" z="%g"/>' % v)
+        ts.append('<triangle v1="%d" v2="%d" v3="%d"/>' % (3 * i, 3 * i + 1, 3 * i + 2))
+    return ('<object id="%s" type="model"><mesh><vertices>%s</vertices><triangles>%s</triangles>'
+            '</mesh></object>' % (oid, "".join(vs), "".join(ts)))
+
+
+def minimal_3mf(n=4, png=None):
+    model = ('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xmlns="%s">'
+             '<resources>%s</resources><build><item objectid="1"/></build></model>' % (NS, _mesh_xml(1, n)))
+    files = {"[Content_Types].xml": CT, "_rels/.rels": RELS, "3D/3dmodel.model": model}
+    if png is not None:
+        files["Metadata/plate_1.png"] = png
+    return files
+
+
+def production_3mf(n_a=3, n_b=5):
+    """Orca / Bambu style: the root model only holds an assembly whose components live in
+    3D/Objects/object_1.model; the assembly is placed twice on the plate."""
+    sub = ('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xmlns="%s">'
+           '<resources>%s%s</resources><build/></model>' % (NS, _mesh_xml(1, n_a), _mesh_xml(2, n_b)))
+    root = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="%s" xmlns:p="%s" requiredextensions="p"><resources>'
+            '<object id="3" type="model"><components>'
+            '<component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+            '<component p:path="/3D/Objects/object_1.model" objectid="2" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>'
+            '</components></object></resources><build>'
+            '<item objectid="3" transform="1 0 0 0 1 0 0 0 1 100 100 0"/>'
+            '<item objectid="3" transform="1 0 0 0 1 0 0 0 1 50 50 0"/>'
+            '</build></model>' % (NS, NS_P))
+    return {"[Content_Types].xml": CT, "_rels/.rels": RELS, "3D/3dmodel.model": root,
+            "3D/Objects/object_1.model": sub}
+
+
+def write_zip(path, files):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return path
+
+
+def gcode_with_png(png, w=300, h=300):
+    b64 = base64.b64encode(png).decode("ascii")
+    small = base64.b64encode(tiny_png((255, 0, 0))).decode("ascii")
+    lines = ["; generated by OrcaSlicer (test fixture)", ";", "; THUMBNAIL_BLOCK_START"]
+    lines.append("; thumbnail begin 32x32 %d" % len(small))
+    lines += ["; " + small[i:i + 78] for i in range(0, len(small), 78)]
+    lines.append("; thumbnail end")
+    lines.append("; thumbnail begin %dx%d %d" % (w, h, len(b64)))
+    lines += ["; " + b64[i:i + 78] for i in range(0, len(b64), 78)]
+    lines.append("; thumbnail end")
+    lines.append("; THUMBNAIL_BLOCK_END")
+    lines += ["; HEADER_BLOCK_START", "; model printing time: 1h 2m 3s; total estimated time: 1h 5m 0s",
+              "; HEADER_BLOCK_END", "G28", "G1 Z0.2 F600"]
+    lines += ["G1 X%d Y%d E0.1" % (i, i) for i in range(50)]
+    lines += ["; filament used [g] = 12.34", "; filament_type = PLA", "; layer_height = 0.2"]
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def gcode_qoi_only():
+    q = base64.b64encode(b"qoif" + b"\x00" * 40).decode("ascii")
+    lines = ["; generated by OrcaSlicer (test fixture)", "; thumbnail_QOI begin 32x32 %d" % len(q),
+             "; " + q, "; thumbnail_QOI end", "G28", "; filament_type = PETG"]
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+PNG = tiny_png()
+
+
+def build_library(root):
+    """Writes a small library under root and returns a dict of name -> path."""
+    p = {}
+    p["bin_stl"] = write(os.path.join(root, "parts", "cube.stl"), binary_stl(12))
+    p["solid_header_stl"] = write(os.path.join(root, "parts", "solid_header.stl"),
+                                  binary_stl(7, header=b"solid exported by a CAD tool"))
+    p["trailing_stl"] = write(os.path.join(root, "parts", "trailing.stl"), binary_stl(6, trailing=b"\x00" * 3))
+    p["ascii_stl"] = write(os.path.join(root, "parts", "nested", "deeper", "ascii.STL"), ascii_stl(5))
+    p["min_3mf"] = write_zip(os.path.join(root, "plates", "simple.3mf"), minimal_3mf(4))
+    p["prod_3mf"] = write_zip(os.path.join(root, "plates", "orca_project.3mf"), production_3mf(3, 5))
+    p["png_3mf"] = write_zip(os.path.join(root, "plates", "with_thumb.3mf"), minimal_3mf(2, png=PNG))
+    p["gcode"] = write(os.path.join(root, "gcode", "benchy_PLA.gcode"), gcode_with_png(PNG))
+    p["gcode_qoi"] = write(os.path.join(root, "gcode", "qoi_only.gcode"), gcode_qoi_only())
+    p["gco"] = write(os.path.join(root, "gcode", "short.gco"), b"G28\n")
+    p["unicode"] = write(os.path.join(root, "Modèles", "星 test.stl"), binary_stl(3))
+    # things the scan must ignore
+    p["txt"] = write(os.path.join(root, "parts", "readme.txt"), b"not a model")
+    p["hidden"] = write(os.path.join(root, ".hidden", "secret.stl"), binary_stl(1))
+    p["skipped"] = write(os.path.join(root, "node_modules", "dep.stl"), binary_stl(1))
+    return p
+
+
+MODEL_KEYS = ("bin_stl", "solid_header_stl", "trailing_stl", "ascii_stl", "min_3mf", "prod_3mf",
+              "png_3mf", "gcode", "gcode_qoi", "gco", "unicode")
