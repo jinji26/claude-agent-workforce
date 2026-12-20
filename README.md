@@ -10,6 +10,13 @@ software work into planning, implementation, review, testing and docs.
 CLAUDE.md         project guidance and the default workflow
 ```
 
+## Projects
+
+- `orca-library-plugin/`: a Library tab for OrcaSlicer (model files, favorites,
+  recently printed, sending prints to a Moonraker printer), built with this
+  workforce. See [orca-library-plugin/INSTALL.md](orca-library-plugin/INSTALL.md)
+  to install it.
+
 ## Using it
 
 Open this repository in Claude Code. The agents in `.claude/agents/` are

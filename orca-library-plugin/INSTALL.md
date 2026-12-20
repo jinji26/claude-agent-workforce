@@ -7,6 +7,25 @@ There are two plugins. Each one is a single file.
 
 Install the test first, then the Library.
 
+## What's new in 0.2.0
+
+- Faster scanning, and your file list stays on screen while the Library looks for new files.
+- Big models load safely. Closing the 3D view (Close or Esc) stops a slow load.
+  Very big STL files show a simplified preview.
+- Cards show each model's size in mm (after its thumbnail or 3D view has been drawn once).
+- Recently printed shows the printer's own pictures, and "Show in library" opens the
+  matching file from your folders.
+- Send to printer, Send & print and Print again. A print only starts after you click
+  "Start print" in a pop-up, and only when the printer is idle.
+- Optional Moonraker API key in Settings, for printers that have a login turned on.
+- Press / or Ctrl+F to search. Esc closes pop-ups and the 3D view, or clears the search.
+- OneDrive files that are only in the cloud get a "cloud" badge instead of being downloaded.
+
+## Upgrading from 0.1.0
+
+Install the new library.py the same way as before (see below), then restart Orca.
+Your folders, favorites and settings are kept. Settings shows "Library 0.2.0" at the bottom when the new one is running.
+
 ## Install a plugin (no typing needed)
 
 1. In Orca, open File > Plugins.
@@ -38,8 +57,39 @@ When you're done, you can remove the test: File > Plugins, right-click Library T
    The Library never moves, renames or deletes your files.
 3. Check: thumbnails appear, search works, the star adds a file to Favorites,
    and clicking an STL or 3MF opens a 3D view you can turn with the mouse.
-4. Settings: type your printer's address (for example 192.168.0.50) and press Test connection.
+4. Settings: type your printer's address (for example 192.168.0.50), press Save, then Test connection.
    Before ZMOD is installed it will say it can't reach the printer. That's expected.
+
+## Sending prints to the printer
+
+This needs ZMOD on the printer and the printer's address in Settings.
+The buttons only show for G-code files (slice the model in Orca first).
+
+- Open a G-code file in the Library. You'll see two buttons:
+  - Send to printer: copies the file to the printer. Nothing prints.
+  - Send & print: copies the file, then asks "Start printing ... now?".
+- In Recently printed, Print again reprints a file that is still on the printer.
+
+How it keeps you safe:
+
+- It always asks first. A print only starts when you click "Start print" in the pop-up.
+  Cancel (or Esc) stops it.
+- The buttons are greyed out while the printer is printing or paused. Just before starting,
+  the Library checks again that the printer is idle; if it isn't, nothing starts.
+- It never retries on its own. If the printer doesn't answer in time, the Library says so.
+  Check the Printer page before trying again.
+- It only reads your files. It never changes or deletes them.
+
+If it says the printer asked for a password or API key: you (or a guide you followed)
+turned on a login for Moonraker. Copy the API key from the printer's web page settings,
+then in the Library open Settings, paste it into "Moonraker API key" under Printer, and click Save key.
+Most ZMOD setups don't need a key, so leave it empty if you never turned a login on.
+
+## Tip: "Open in Orca" opens a second Orca window
+
+Turn on Orca's single-instance option once: open Preferences (press Ctrl+P, or use the menu at the top left), and on the
+General page tick "Allow only one OrcaSlicer instance". Files then open in the Orca
+you already have open.
 
 ## If something goes wrong
 
