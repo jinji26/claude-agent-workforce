@@ -103,7 +103,10 @@ class _Handler(BaseHTTPRequestHandler):
             srv.uploads.append({"headers": dict(self.headers), "body": body})
             m = re.search(rb'name="file"; filename="([^"]*)"', body)
             name = m.group(1).decode("utf-8", "replace") if m else "uploaded.gcode"
-            self._json(201, {"result": {"item": {"path": name, "root": "gcodes"}, "action": "create_file"}})
+            reply = srv.upload_reply
+            if reply is None:
+                reply = {"result": {"item": {"path": name, "root": "gcodes"}, "action": "create_file"}}
+            self._json(201, reply)
         elif u.path == "/printer/print/start":
             srv.prints.append({"query": parse_qs(u.query), "body": body})
             self._json(200, {"result": "ok"})
@@ -122,6 +125,7 @@ class FakeMoonraker:
         self.headers = []
         self.uploads = []
         self.prints = []
+        self.upload_reply = None   # set to a dict to change what an upload answers
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.daemon_threads = True
         self.httpd.block_on_close = False

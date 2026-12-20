@@ -60,7 +60,8 @@ MAX_VIEW_BYTES = 250 * 1024 * 1024      # biggest model file the 3D view will op
 MAX_THUMB_RENDER_BYTES = 25 * 1024 * 1024  # biggest STL we draw a thumbnail for
 MAX_TRIS = 500000                       # 3MF previews above this are thinned out
 MAX_STL_TRIS = 1500000                  # binary STL previews above this are thinned out
-CHUNK = 3 * 1024 * 1024                 # raw bytes per mesh message
+CHUNK = 3 * 1024 * 1024 - 64 * 1024     # raw bytes per mesh message: a full chunk as base64
+                                        # plus its JSON still fits in one POLL_BUDGET reply
 POLL_BUDGET = 4 * 1024 * 1024           # rough size cap per poll reply
 KEY_RE = re.compile(r"^[0-9a-f]{20}$")
 THUMB_FILE_RE = re.compile(r"^([0-9a-f]{20})\.(png|jpg|json|none)$")
@@ -517,6 +518,10 @@ def walk_files(root):
 # the library engine (shared by the page; runs work on background threads)
 # --------------------------------------------------------------------------
 
+class FileChangedError(Exception):
+    """A file got shorter while it was being sent to the printer."""
+
+
 class Engine:
     def __init__(self):
         self.lock = threading.RLock()
@@ -529,6 +534,7 @@ class Engine:
         self.start_error = ""
         self.supervisor = None
         self.workers = {}
+        self.worker_threads = {}      # queue name -> [(thread, its stop event)], from every run
         self.storage = None
         self.settings = json.loads(json.dumps(DEFAULT_SETTINGS))
         self.settings_loaded = False
@@ -542,9 +548,10 @@ class Engine:
         self.scan_sent = []           # files of the running scan already sent to the page
         self.thumb_queued = {}        # key -> number of page requests waiting for that thumb
         self.net_queued = set()
+        self.page_gen = 0             # +1 on every hello: mesh work for an older page is dropped
         self.view_req = 0
         self.readers = collections.OrderedDict()  # mesh req -> pending reader, sent by drain()
-        self.mesh_jobs = set()        # mesh reqs queued or running
+        self.mesh_jobs = set()        # (page_gen, req) of mesh jobs queued or running
         self.mesh_cancelled = set()   # of those, the ones the page cancelled
         self.printer_base = None
         self.uploading = False        # a G-code upload is queued or running
@@ -665,20 +672,28 @@ class Engine:
         """Supervisor thread: starts the worker threads and restarts any that die."""
         queues = (("library-main", self.q_main), ("library-bulk", self.q_bulk),
                   ("library-net", self.q_net), ("library-dialog", self.q_dialog))
-        workers = {}
         while not stop.is_set():
+            waiting_for_old = False
             for name, q in queues:
-                t = workers.get(name)
-                if t is None or not t.is_alive():
+                with self.lock:
+                    if stop.is_set():
+                        break
+                    alive = [(t, s) for t, s in self.worker_threads.get(name, []) if t.is_alive()]
+                    self.worker_threads[name] = alive
+                    if alive:
+                        # Ours is running, or a worker from before the tab was reopened is
+                        # finishing its last job: never two workers on one queue at once.
+                        waiting_for_old = waiting_for_old or any(s is not stop for _t, s in alive)
+                        continue
                     try:
                         t = threading.Thread(target=self.loop, args=(q, stop), name=name, daemon=True)
                         t.start()
-                        workers[name] = t
+                        alive.append((t, stop))
                     except Exception as e:  # noqa: BLE001
                         self.start_error = "Could not start background work (%s): %s" % (name, e)
             with self.lock:
-                self.workers = dict(workers)
-            stop.wait(2.0)
+                self.workers = {n: ts[-1][0] for n, ts in self.worker_threads.items() if ts}
+            stop.wait(0.05 if waiting_for_old else 2.0)
 
     def put(self, which, job, *args):
         with self.lock:
@@ -874,20 +889,24 @@ class Engine:
             self.save_settings()
         self.send_settings()
 
-    def job_mesh(self, path, req, purpose):
+    def job_mesh(self, path, req, purpose, gen=None):
+        gen = self.page_gen if gen is None else gen
         try:
-            self._mesh(path, req, purpose)
+            self._mesh(path, req, purpose, gen)
         finally:
             with self.lock:
-                self.mesh_jobs.discard(req)
-                self.mesh_cancelled.discard(req)
+                self.mesh_jobs.discard((gen, req))
+                self.mesh_cancelled.discard((gen, req))
 
-    def mesh_dropped(self, req, purpose):
+    def mesh_dropped(self, req, purpose, gen):
+        """True if the page no longer wants this mesh: cancelled, superseded by a newer view,
+        or asked for by a page that has since been reloaded (its req ids mean nothing now)."""
         with self.lock:
-            return req in self.mesh_cancelled or (purpose == "view" and req < self.view_req)
+            return (gen != self.page_gen or (gen, req) in self.mesh_cancelled
+                    or (purpose == "view" and req < self.view_req))
 
-    def _mesh(self, path, req, purpose):
-        if self.mesh_dropped(req, purpose):
+    def _mesh(self, path, req, purpose, gen):
+        if self.mesh_dropped(req, purpose, gen):
             return
         if not self.allowed(path):
             self.emit({"type": "mesh_error", "req": req, "error": "That file isn't in your library folders."})
@@ -917,7 +936,7 @@ class Engine:
             self.emit({"type": "mesh_error", "req": req, "error": "Only STL and 3MF files have a 3D view."})
             return
         with self.lock:
-            if self.mesh_dropped(req, purpose):
+            if self.mesh_dropped(req, purpose, gen):
                 return
             # drain() sends mesh_begin, the chunks and mesh_done from here, a few per poll.
             self.readers[req] = {"purpose": purpose, "kind": kind, "note": note, "raw": raw,
@@ -964,20 +983,28 @@ class Engine:
         return any(is_under(path, f) for f in folders)
 
     def job_scan(self):
+        state = {"finished": False}
         try:
-            self._scan()
+            self._scan(state)
         finally:
             with self.lock:
-                self.scans_pending = max(0, self.scans_pending - 1)
-                self.scan_running = False
-                self.scan_sent = []
+                if not state["finished"]:   # stopped early: _scan didn't get to finish_scan
+                    self.finish_scan_locked()
+
+    def finish_scan_locked(self):
+        """Mark the scan as over. Called with the lock held, in the same step that sends
+        scan_done, so a page reload (job_hello) never sees a finished scan as still running."""
+        self.scans_pending = max(0, self.scans_pending - 1)
+        self.scan_running = False
+        self.scan_sent = []
 
     def send_scan_batch(self, batch):
         with self.lock:               # same lock as job_hello's re-send, so nothing is sent twice
             self.scan_sent.extend(batch)
             self.emit({"type": "scan_files", "files": batch})
 
-    def _scan(self):
+    def _scan(self, state=None):
+        state = state if state is not None else {}
         with self.lock:
             folders = list(self.settings["folders"])
             self.scan_running = True
@@ -1031,7 +1058,9 @@ class Engine:
             self.files = files
             self.truncated = truncated
             self.paths = set(e["p"] for e in files)
-        self.emit({"type": "scan_done", "count": len(files), "truncated": truncated})
+            self.finish_scan_locked()
+            state["finished"] = True
+            self.emit({"type": "scan_done", "count": len(files), "truncated": truncated})
         if not truncated and not missing:
             self.prune_thumbs(set(e["k"] for e in files))
 
@@ -1436,12 +1465,15 @@ class Engine:
             progress = {"sent": 0, "at": 0.0}
 
             def body():
+                # Exactly `size` bytes of the file, as Content-Length promised: a file that
+                # grew is cut at `size`; one that shrank stops the upload instead of leaving
+                # the printer waiting for bytes that never come.
                 yield pre
                 with open(path, "rb") as f:
-                    while True:
-                        part = f.read(UPLOAD_CHUNK)
+                    while progress["sent"] < size:
+                        part = f.read(min(UPLOAD_CHUNK, size - progress["sent"]))
                         if not part:
-                            break
+                            raise FileChangedError("the file got shorter while it was being sent")
                         progress["sent"] += len(part)
                         now = time.time()
                         if now - progress["at"] >= 0.5:
@@ -1464,13 +1496,19 @@ class Engine:
                     reply["text"] = "The printer didn't accept the file%s." % (
                         ": " + e.moonraker_message if getattr(e, "moonraker_message", "") else " (%s)" % e.code)
                 return
+            except FileChangedError:
+                reply["text"] = "The file changed while it was being sent. Nothing was printed. Try again."
+                return
             except Exception as e:  # noqa: BLE001
-                reply["text"] = "Sending stopped part way: %s. Nothing was printed." % e
+                if isinstance(getattr(e, "reason", None), FileChangedError):   # wrapped by urllib
+                    reply["text"] = "The file changed while it was being sent. Nothing was printed. Try again."
+                else:
+                    reply["text"] = "Sending stopped part way: %s. Nothing was printed." % e
                 return
             if progress["sent"] != size:
                 reply["text"] = "The file changed while it was being sent. Try again."
                 return
-            remote = name
+            remote = safe                # the name the printer was sent, if it doesn't say
             try:
                 item = (json.loads(raw.decode("utf-8", "replace")).get("result") or {}).get("item") or {}
                 if isinstance(item.get("path"), str) and item["path"]:
@@ -1526,6 +1564,12 @@ class Engine:
     def handle(self, data):
         t = data.get("type")
         if t == "hello":
+            with self.lock:
+                # A (re)loaded page starts its own mesh req ids: forget the old page's.
+                self.page_gen += 1
+                self.readers.clear()
+                self.mesh_cancelled.clear()
+                self.view_req = 0
             self.put("main", "hello")
         elif t == "rescan":
             self.queue_scan()
@@ -1552,23 +1596,29 @@ class Engine:
         elif t == "clear_thumbs":
             self.put("bulk", "clear_thumbs")
         elif t == "mesh":
-            req = int(data.get("req") or 0)
+            try:
+                req = int(data.get("req") or 0)
+            except (TypeError, ValueError):
+                return
             purpose = "thumb" if data.get("purpose") == "thumb" else "view"
             with self.lock:
+                gen = self.page_gen
                 if purpose == "view":
                     self.view_req = max(self.view_req, req)
                     for r in [r for r, rd in self.readers.items() if rd["purpose"] == "view" and r < req]:
                         del self.readers[r]   # an older view still being sent: no longer wanted
-                self.mesh_jobs.add(req)
-            self.put("main" if purpose == "view" else "bulk", "mesh", str(data.get("path") or ""), req, purpose)
+                self.mesh_jobs.add((gen, req))
+            self.put("main" if purpose == "view" else "bulk", "mesh", str(data.get("path") or ""), req, purpose,
+                     gen)
         elif t == "cancel_mesh":
             try:
                 req = int(data.get("req") or 0)
             except (TypeError, ValueError):
                 return
             with self.lock:
-                if self.readers.pop(req, None) is None and req in self.mesh_jobs:
-                    self.mesh_cancelled.add(req)   # still loading: the job drops it when done
+                key = (self.page_gen, req)
+                if self.readers.pop(req, None) is None and key in self.mesh_jobs:
+                    self.mesh_cancelled.add(key)   # still loading: the job drops it when done
         elif t == "pick_folder":
             self.put("dialog", "pick_folder")
         elif t == "reveal":
@@ -1595,9 +1645,10 @@ class Engine:
                 self.uploading = True
             self.put("net", "upload", str(data.get("path") or ""), bool(data.get("print")))
         elif t == "start_print":
-            fn = str(data.get("filename") or "").replace("\\", "/")
+            fn = str(data.get("filename") or "")
             parts = fn.split("/")
-            if (not fn or len(fn) > 1024 or fn.startswith("/") or ".." in parts
+            # Backslashes are refused, not rewritten: they'd name a different file on the printer.
+            if (not fn or len(fn) > 1024 or fn.startswith("/") or ".." in parts or "\\" in fn
                     or MODEL_EXTS.get(posixpath.splitext(fn)[1].lower()) != "gcode"):
                 self.emit({"type": "notice", "level": "warn", "text": "That doesn't look like a G-code file on the printer."})
                 return
@@ -1794,7 +1845,8 @@ const S = {
   renderQueue: [], renderBusy: false,
   printer: null, history: null, lastPrinterAsk: 0, lastHistoryAsk: 0,
   hthumbs: {}, hthumbAsked: new Set(), upload: null, wasBusy: false, matchIdx: null, lpCache: null,
-  meshes: {}, reqSeq: 1, current: null, missingFolder: null,
+  // mesh req ids start from the clock, so they never repeat an earlier page's ids
+  meshes: {}, reqSeq: Date.now() * 1000 + Math.floor(Math.random() * 1000), current: null, missingFolder: null,
 };
 let favSet = new Set();
 
@@ -2236,13 +2288,19 @@ function askStart(filename, intro) {
   });
 }
 let confirmOk = null;
+const confirmQueue = [];   // dialogs asked for while one is open: shown in turn, never swapped in
 function showConfirm(text, onOk) {
+  if (confirmOpen()) { confirmQueue.push([text, onOk]); return; }
   confirmOk = onOk;
   document.getElementById('cfmsg').textContent = text;
   document.getElementById('confirm').style.display = 'flex';
   document.getElementById('cfno').focus();
 }
-function closeConfirm() { confirmOk = null; document.getElementById('confirm').style.display = 'none'; }
+function closeConfirm() {
+  confirmOk = null; document.getElementById('confirm').style.display = 'none';
+  const next = confirmQueue.shift();
+  if (next) showConfirm(next[0], next[1]);
+}
 function confirmOpen() { return document.getElementById('confirm').style.display === 'flex'; }
 document.getElementById('cfno').onclick = closeConfirm;
 document.getElementById('cfyes').onclick = () => { const ok = confirmOk; closeConfirm(); if (ok) ok(); };
@@ -2263,7 +2321,8 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (confirmOpen()) closeConfirm();
     else if (overlayOpen()) closeOverlay();
-    else if (S.q || e.target.id === 'q') { const q = document.getElementById('q'); q.value = ''; S.q = ''; q.blur(); S.shown = 240; render(); }
+    else if (e.target.id === 'q' || (S.q && !typing)) { const q = document.getElementById('q'); q.value = ''; S.q = ''; q.blur(); S.shown = 240; render(); }
+    else if (typing) e.target.blur();   // another field: just leave it, keep the search
     return;
   }
   if (confirmOpen() || overlayOpen()) return;
