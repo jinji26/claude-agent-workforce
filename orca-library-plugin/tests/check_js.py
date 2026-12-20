@@ -1,6 +1,7 @@
 """Checks the JavaScript inside both plugin pages.
 
-  python3 orca-library-plugin/tests/check_js.py              syntax of every <script>, and parseSTL on test STLs
+  python3 orca-library-plugin/tests/check_js.py              syntax of every <script>, parseSTL on test STLs,
+                                                             and looseStem on Orca-style file names
   python3 orca-library-plugin/tests/check_js.py --bugfixes   known-bug checks (expected to fail until fixed)
 
 Needs `node` on PATH. Exits non-zero if any check fails.
@@ -37,6 +38,31 @@ for (const p of stls) {
 }
 process.stdout.write(JSON.stringify(out));
 """
+
+
+LOOSE_RUNNER = r"""
+const fs = require('fs'), vm = require('vm');
+const [fnFile, namesFile] = process.argv.slice(2);
+const sandbox = {};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(fnFile, 'utf8'), sandbox);
+const out = {};
+for (const n of JSON.parse(fs.readFileSync(namesFile, 'utf8'))) {
+  try { out[n] = sandbox.looseStem(n); } catch (e) { out[n] = {error: String(e && e.message || e)}; }
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+# history file name -> the name looseStem should reduce it to
+LOOSE_CASES = {
+    "Benchy_plate_1_PLA_1h23m.gcode": "benchy",
+    "part_0.2mm_PLA_2d3h4m": "part",
+    "model.gcode.3mf": "model",
+    "sub dir/Vase_PETG_45m.gcode": "vase",
+    "C:\\prints\\Bracket_plate_2.gcode": "bracket",
+    "cube 2.stl": "cube 2",              # a plain number is part of the name, not a print time
+    "Gear-Box.stl": "gear box",
+}
 
 
 def extract_function(src, name):
@@ -76,6 +102,30 @@ class Checker:
         if r.returncode != 0:
             raise RuntimeError(r.stderr.strip())
         return json.loads(r.stdout)
+
+    def run_loose(self, src, names):
+        fn_file = os.path.join(self.tmp, "looseStem.js")
+        names_file = os.path.join(self.tmp, "names.json")
+        runner = os.path.join(self.tmp, "loose_runner.js")
+        with open(fn_file, "w", encoding="utf-8") as f:
+            f.write(src)
+        with open(names_file, "w", encoding="utf-8") as f:
+            json.dump(list(names), f)
+        with open(runner, "w", encoding="utf-8") as f:
+            f.write(LOOSE_RUNNER)
+        r = subprocess.run(["node", runner, fn_file, names_file], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip())
+        return json.loads(r.stdout)
+
+
+def loose_stem_source(page):
+    """looseStem plus what it uses (baseName, ORCA_TAIL), or None if any piece is missing."""
+    parts = [extract_function(page, "baseName")]
+    m = re.search(r"^const ORCA_TAIL\s*=.*;$", page, re.M)
+    parts.append(m.group(0) if m else None)
+    parts.append(extract_function(page, "looseStem"))
+    return None if None in parts else "\n".join(parts)
 
 
 def main(argv):
@@ -131,6 +181,14 @@ def main(argv):
                 if ok and label != "ascii":
                     ok = g["first"] == [0, 0, 0, 1, 0, 0, 0, 1, 0]
                 c.result(ok, "%s STL -> %d triangles" % (label, n), "got %r" % g)
+
+        print("looseStem (node vm):")
+        src = loose_stem_source(lib_page)
+        c.result(src is not None, "looseStem, baseName and ORCA_TAIL found in library.py")
+        if src is not None:
+            got = c.run_loose(src, LOOSE_CASES)
+            for name, want in LOOSE_CASES.items():
+                c.result(got.get(name) == want, "%r -> %r" % (name, want), "got %r" % (got.get(name),))
         print("%d check(s) failed." % c.failed if c.failed else "All JavaScript checks passed.")
         return 1 if c.failed else 0
     finally:

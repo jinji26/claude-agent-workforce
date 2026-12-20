@@ -1,14 +1,18 @@
 """A tiny fake Moonraker on 127.0.0.1 (random port) for tests.
 
 mode: "ok" (default), "401" (every request is refused), "slow" (waits `delay` seconds first).
-Uploads and print starts are recorded in .uploads / .prints.
+state: print_stats.state to report (default "printing").
+jobs: history jobs to serve (default JOBS).
+files: {"path/under/gcodes.png": bytes} served at /server/files/gcodes/<path> (URL-decoded).
+Uploads and print starts are recorded in .uploads / .prints; every request's headers in .headers.
 """
 
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 STATUS = {
     "extruder": {"temperature": 215.3, "target": 220.0},
@@ -38,6 +42,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _gate(self):
         srv = self.server.fake
         srv.requests.append((self.command, self.path))
+        srv.headers.append((self.command, self.path, dict(self.headers)))
         if srv.mode == "slow":
             time.sleep(srv.delay)
         if srv.mode == "401":
@@ -62,10 +67,28 @@ class _Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/printer/objects/query":
             want = parse_qs(u.query)
-            status = {k: STATUS[k] for k in want if k in STATUS}
+            full = dict(STATUS)
+            if self.server.fake.state is not None:
+                full["print_stats"] = dict(STATUS["print_stats"], state=self.server.fake.state)
+            status = {k: full[k] for k in want if k in full}
             self._json(200, {"result": {"eventtime": 1.0, "status": status}})
         elif u.path == "/server/history/list":
-            self._json(200, {"result": {"count": len(JOBS), "jobs": JOBS}})
+            jobs = self.server.fake.jobs
+            self._json(200, {"result": {"count": len(jobs), "jobs": jobs}})
+        elif u.path.startswith("/server/files/gcodes/"):
+            rel = unquote(u.path[len("/server/files/gcodes/"):])
+            data = self.server.fake.files.get(rel)
+            if data is None:
+                self._json(404, {"error": {"code": 404, "message": "File not found"}})
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         else:
             self._json(404, {"error": {"code": 404, "message": "Not Found"}})
 
@@ -78,7 +101,9 @@ class _Handler(BaseHTTPRequestHandler):
         srv = self.server.fake
         if u.path == "/server/files/upload":
             srv.uploads.append({"headers": dict(self.headers), "body": body})
-            self._json(201, {"result": {"item": {"path": "uploaded.gcode", "root": "gcodes"}, "action": "create_file"}})
+            m = re.search(rb'name="file"; filename="([^"]*)"', body)
+            name = m.group(1).decode("utf-8", "replace") if m else "uploaded.gcode"
+            self._json(201, {"result": {"item": {"path": name, "root": "gcodes"}, "action": "create_file"}})
         elif u.path == "/printer/print/start":
             srv.prints.append({"query": parse_qs(u.query), "body": body})
             self._json(200, {"result": "ok"})
@@ -87,10 +112,14 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class FakeMoonraker:
-    def __init__(self, mode="ok", delay=5.0):
+    def __init__(self, mode="ok", delay=5.0, state=None, jobs=None, files=None):
         self.mode = mode
         self.delay = delay
+        self.state = state
+        self.jobs = JOBS if jobs is None else jobs
+        self.files = dict(files or {})
         self.requests = []
+        self.headers = []
         self.uploads = []
         self.prints = []
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
