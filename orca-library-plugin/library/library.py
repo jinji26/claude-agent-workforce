@@ -40,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from array import array
@@ -57,8 +58,14 @@ MAX_VIEW_BYTES = 250 * 1024 * 1024      # biggest model file the 3D view will op
 MAX_THUMB_RENDER_BYTES = 25 * 1024 * 1024  # biggest STL we draw a thumbnail for
 MAX_TRIS = 1000000                      # 3MF previews above this are thinned out
 CHUNK = 3 * 1024 * 1024                 # raw bytes per mesh message
-POLL_BUDGET = 8 * 1024 * 1024           # rough size cap per poll reply
+POLL_BUDGET = 4 * 1024 * 1024           # rough size cap per poll reply
 KEY_RE = re.compile(r"^[0-9a-f]{20}$")
+THUMB_FILE_RE = re.compile(r"^([0-9a-f]{20})\.(png|jpg|json|none)$")
+GCODE_TAIL = 1024 * 1024                # bytes read from the end of a G-code file for its info
+# Windows file attributes of OneDrive "online-only" placeholders: OFFLINE, RECALL_ON_OPEN,
+# RECALL_ON_DATA_ACCESS. Opening such a file makes Windows download it, so we leave it alone.
+CLOUD_ATTRS = 0x1000 | 0x40000 | 0x400000
+SORTS = ("newest", "name", "size", "folder")
 
 DEFAULT_SETTINGS = {
     "folders": [],
@@ -135,7 +142,7 @@ def gcode_extract(path):
         head = f.read(3 * 1024 * 1024)
         tail = b""
         if size > len(head):
-            f.seek(max(len(head), size - 256 * 1024))
+            f.seek(max(len(head), size - GCODE_TAIL))
             tail = f.read()
     text = head.decode("utf-8", "replace")
     best = None
@@ -354,6 +361,42 @@ def read_3mf(path, max_tris=MAX_TRIS):
     return out, total, note
 
 
+def _str_list(v):
+    if not isinstance(v, list):
+        return None
+    return [x for x in v if isinstance(x, str) and x]
+
+
+SETTING_CHECKS = {
+    "folders": _str_list,
+    "favorites": _str_list,
+    "printer_ip": lambda v: v if isinstance(v, str) else None,
+    "stl_thumbs": lambda v: v if isinstance(v, bool) else None,
+    "sort": lambda v: v if isinstance(v, str) and v in SORTS else None,
+}
+
+
+def clean_settings(data):
+    """Type-check loaded settings: bad values fall back to the default per key.
+
+    Returns (settings, unknown_keys, names_of_reset_keys). Unknown keys (maybe from a newer
+    version) aren't used or sent to the page, but are written back when settings are saved."""
+    out = json.loads(json.dumps(DEFAULT_SETTINGS))
+    extra = {}
+    bad = []
+    for k, v in data.items():
+        check = SETTING_CHECKS.get(k)
+        if check is None:
+            extra[k] = v
+            continue
+        good = check(v)
+        if good is None:
+            bad.append(k)
+        else:
+            out[k] = good
+    return out, extra, bad
+
+
 # --------------------------------------------------------------------------
 # the library engine (shared by the page; runs work on background threads)
 # --------------------------------------------------------------------------
@@ -365,15 +408,23 @@ class Engine:
         self.q_main = queue.Queue()   # settings, viewer meshes, actions
         self.q_bulk = queue.Queue()   # scanning, thumbnails
         self.q_net = queue.Queue()    # printer
+        self.q_dialog = queue.Queue()  # folder picker (it waits for you, so it gets its own worker)
         self.started = False
         self.start_error = ""
+        self.supervisor = None
+        self.workers = {}
         self.storage = None
         self.settings = json.loads(json.dumps(DEFAULT_SETTINGS))
         self.settings_loaded = False
+        self.extra_settings = {}      # unknown keys from the settings file, kept when saving
         self.files = None
+        self.truncated = False
         self.paths = set()
         self.busy = 0
-        self.thumb_queued = set()
+        self.scans_pending = 0        # scans queued or running
+        self.scan_running = False
+        self.scan_sent = []           # files of the running scan already sent to the page
+        self.thumb_queued = {}        # key -> number of page requests waiting for that thumb
         self.net_queued = set()
         self.view_req = 0
         self.printer_base = None
@@ -383,13 +434,31 @@ class Engine:
     def emit(self, item):
         self.out.append(item)
 
+    @staticmethod
+    def item_size(it):
+        """Rough JSON size of one reply item: every string counts, lists/dicts are measured."""
+        n = 100
+        for v in it.values():
+            if isinstance(v, str):
+                n += len(v) + 8
+            elif isinstance(v, (list, dict)):
+                try:
+                    n += len(json.dumps(v))
+                except (TypeError, ValueError):
+                    n += 1000
+            else:
+                n += 24
+        return n
+
     def drain(self):
         items = []
         used = 0
-        while self.out and used < POLL_BUDGET:
-            it = self.out.popleft()
-            items.append(it)
-            used += len(it.get("b64", "")) + 200
+        while self.out:
+            size = self.item_size(self.out[0])
+            if items and used + size > POLL_BUDGET:
+                break                 # an oversize item still goes, but alone
+            items.append(self.out.popleft())
+            used += size
         with self.lock:
             busy = self.busy + len(self.out)
         return {"type": "batch", "items": items, "busy": busy, "error": self.start_error}
@@ -407,25 +476,65 @@ class Engine:
             path = os.path.join(base, "OrcaSlicer", "orca_library_data")
         self.storage = path
 
+    def running(self):
+        sup = self.supervisor
+        return self.started and not self.stop.is_set() and sup is not None and sup.is_alive()
+
     def start(self):
-        if self.started:
-            return
-        self.started = True
+        """Called from the UI thread. Starts ONE supervisor thread, which starts the workers.
+
+        Starts again if an earlier run was stopped (tab unloaded) or its threads died."""
+        with self.lock:
+            if self.running():
+                return
+            if self.stop.is_set():
+                self.stop = threading.Event()   # old threads keep the old (set) event and exit
+            stop = self.stop
+            self.started = True
         self.ensure_storage()
         try:
-            for name, q in (("library-main", self.q_main), ("library-bulk", self.q_bulk),
-                            ("library-net", self.q_net)):
-                threading.Thread(target=self.loop, args=(q,), name=name, daemon=True).start()
+            sup = threading.Thread(target=self.supervise, args=(stop,), name="library-supervisor", daemon=True)
+            sup.start()
         except Exception as e:  # noqa: BLE001
-            self.start_error = "Could not start background work: %r" % (e,)
+            with self.lock:
+                self.started = False
+                self.supervisor = None
+            self.start_error = ("The Library couldn't start its background work, so it can't list files. "
+                                "Check that the plugin is allowed to use threads, then reopen the tab. "
+                                "(%s: %s)" % (type(e).__name__, e))
+            return
+        with self.lock:
+            self.supervisor = sup
+        self.start_error = ""
+
+    def supervise(self, stop):
+        """Supervisor thread: starts the worker threads and restarts any that die."""
+        queues = (("library-main", self.q_main), ("library-bulk", self.q_bulk),
+                  ("library-net", self.q_net), ("library-dialog", self.q_dialog))
+        workers = {}
+        while not stop.is_set():
+            for name, q in queues:
+                t = workers.get(name)
+                if t is None or not t.is_alive():
+                    try:
+                        t = threading.Thread(target=self.loop, args=(q, stop), name=name, daemon=True)
+                        t.start()
+                        workers[name] = t
+                    except Exception as e:  # noqa: BLE001
+                        self.start_error = "Could not start background work (%s): %s" % (name, e)
+            with self.lock:
+                self.workers = dict(workers)
+            stop.wait(2.0)
 
     def put(self, which, job, *args):
         with self.lock:
             self.busy += 1
-        {"main": self.q_main, "bulk": self.q_bulk, "net": self.q_net}[which].put((job, args))
+        {"main": self.q_main, "bulk": self.q_bulk, "net": self.q_net,
+         "dialog": self.q_dialog}[which].put((job, args))
 
-    def loop(self, q):
-        while not self.stop.is_set():
+    def loop(self, q, stop=None):
+        stop = stop or self.stop
+        while not stop.is_set():
             try:
                 job, args = q.get(timeout=1.0)
             except queue.Empty:
@@ -450,9 +559,16 @@ class Engine:
             with open(self.settings_file(), "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                for k in DEFAULT_SETTINGS:
-                    if k in data:
-                        self.settings[k] = data[k]
+                clean, extra, bad = clean_settings(data)
+                with self.lock:
+                    self.settings = clean
+                    self.extra_settings = extra
+                if bad:
+                    self.emit({"type": "notice", "level": "warn",
+                               "text": "Some saved settings looked wrong and were reset: %s." % ", ".join(bad)})
+            else:
+                self.emit({"type": "notice", "level": "warn",
+                           "text": "Settings file couldn't be read, so defaults are in use."})
         except FileNotFoundError:
             pass
         except Exception as e:  # noqa: BLE001
@@ -463,7 +579,9 @@ class Engine:
         os.makedirs(self.storage, exist_ok=True)
         tmp = self.settings_file() + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.settings, f, indent=2)
+            data = dict(self.extra_settings)
+            data.update(self.settings)
+            json.dump(data, f, indent=2)
         os.replace(tmp, self.settings_file())
 
     def send_settings(self):
@@ -508,15 +626,31 @@ class Engine:
         self.load_settings()
         self.send_settings()
         self.emit({"type": "suggestions", "s": self.suggestions()})
-        if self.files is not None:
-            self.emit({"type": "scan_begin", "folders": self.settings["folders"]})
-            for i in range(0, len(self.files), 500):
-                self.emit({"type": "scan_files", "files": self.files[i:i + 500]})
-            self.emit({"type": "scan_done", "count": len(self.files), "truncated": False})
-        elif self.settings["folders"]:
-            self.put("bulk", "scan")
+        with self.lock:
+            if self.scans_pending:
+                # A scan is queued or running (the page was reloaded meanwhile): don't queue
+                # another. If it's running, re-send what it found so far; the rest follows.
+                if self.scan_running:
+                    self.emit({"type": "scan_begin", "folders": list(self.settings["folders"])})
+                    for i in range(0, len(self.scan_sent), 500):
+                        self.emit({"type": "scan_files", "files": self.scan_sent[i:i + 500]})
+                return
+            files, truncated = self.files, self.truncated
+            folders = list(self.settings["folders"])
+        if files is not None:
+            self.emit({"type": "scan_begin", "folders": folders})
+            for i in range(0, len(files), 500):
+                self.emit({"type": "scan_files", "files": files[i:i + 500]})
+            self.emit({"type": "scan_done", "count": len(files), "truncated": truncated})
+        elif folders:
+            self.queue_scan()
         else:
             self.emit({"type": "scan_done", "count": 0, "truncated": False})
+
+    def queue_scan(self):
+        with self.lock:
+            self.scans_pending += 1
+        self.put("bulk", "scan")
 
     def job_add_folder(self, path, create):
         p = norm_path(path)
@@ -538,14 +672,14 @@ class Engine:
             self.save_settings()
         self.send_settings()
         self.emit({"type": "notice", "level": "ok", "text": "Added %s. Looking for models now." % p})
-        self.put("bulk", "scan")
+        self.queue_scan()
 
     def job_remove_folder(self, path):
         with self.lock:
             self.settings["folders"] = [f for f in self.settings["folders"] if not same_path(f, path)]
             self.save_settings()
         self.send_settings()
-        self.put("bulk", "scan")
+        self.queue_scan()
 
     def job_toggle_fav(self, path):
         with self.lock:
@@ -570,7 +704,7 @@ class Engine:
                 self.printer_base = None
             elif key == "stl_thumbs":
                 self.settings["stl_thumbs"] = bool(value)
-            elif key == "sort" and value in ("newest", "name", "size", "folder"):
+            elif key == "sort" and value in SORTS:
                 self.settings["sort"] = value
             else:
                 return
@@ -648,20 +782,40 @@ class Engine:
 
     # ---- jobs: bulk thread
     def allowed(self, path):
-        if path in self.paths:
-            return True
-        return any(is_under(path, f) for f in self.settings["folders"])
+        with self.lock:
+            if path in self.paths:
+                return True
+            folders = list(self.settings["folders"])
+        return any(is_under(path, f) for f in folders)
 
     def job_scan(self):
+        try:
+            self._scan()
+        finally:
+            with self.lock:
+                self.scans_pending = max(0, self.scans_pending - 1)
+                self.scan_running = False
+                self.scan_sent = []
+
+    def send_scan_batch(self, batch):
+        with self.lock:               # same lock as job_hello's re-send, so nothing is sent twice
+            self.scan_sent.extend(batch)
+            self.emit({"type": "scan_files", "files": batch})
+
+    def _scan(self):
         with self.lock:
             folders = list(self.settings["folders"])
-        self.emit({"type": "scan_begin", "folders": folders})
+            self.scan_running = True
+            self.scan_sent = []
+            self.emit({"type": "scan_begin", "folders": folders})
         files = []
         seen = set()
         batch = []
         truncated = False
+        missing = False
         for root in folders:
             if not os.path.isdir(root):
+                missing = True
                 self.emit({"type": "notice", "level": "warn",
                            "text": "Can't open %s. Is the drive connected?" % root})
                 continue
@@ -687,7 +841,7 @@ class Engine:
                     files.append(e)
                     batch.append(e)
                     if len(batch) >= 400:
-                        self.emit({"type": "scan_files", "files": batch})
+                        self.send_scan_batch(batch)
                         batch = []
                     if len(files) >= MAX_FILES:
                         truncated = True
@@ -697,11 +851,28 @@ class Engine:
             if truncated:
                 break
         if batch:
-            self.emit({"type": "scan_files", "files": batch})
+            self.send_scan_batch(batch)
         with self.lock:
             self.files = files
+            self.truncated = truncated
             self.paths = set(e["p"] for e in files)
         self.emit({"type": "scan_done", "count": len(files), "truncated": truncated})
+        if not truncated and not missing:
+            self.prune_thumbs(set(e["k"] for e in files))
+
+    def prune_thumbs(self, keep):
+        """After a full scan, delete cached thumbnails (in the plugin's own storage only)
+        for files that are no longer in the library."""
+        d = os.path.join(self.storage, "thumbs")
+        if not os.path.isdir(d):
+            return
+        for fn in os.listdir(d):
+            m = THUMB_FILE_RE.match(fn)
+            if m and m.group(1) not in keep:
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
 
     def thumbs_dir(self):
         d = os.path.join(self.storage, "thumbs")
@@ -709,15 +880,24 @@ class Engine:
         return d
 
     def job_thumb(self, path, key):
+        """Every page request gets exactly one 'thumb' reply, whatever happens."""
+        reply = None
         try:
-            self._thumb(path, key)
+            reply = self._thumb(path, key)
+        except Exception:  # noqa: BLE001  (unreadable / vanished / corrupt file: no thumbnail)
+            reply = None
         finally:
+            if reply is None:
+                reply = {"type": "thumb", "k": key, "url": None, "info": None}
             with self.lock:
-                self.thumb_queued.discard(key)
+                n = self.thumb_queued.pop(key, 0)
+            for _ in range(max(1, n)):
+                self.emit(dict(reply))
 
     def _thumb(self, path, key):
+        """Return the 'thumb' reply for one file, or None when there's no thumbnail."""
         if not KEY_RE.match(key or "") or not self.allowed(path):
-            return
+            return None
         d = self.thumbs_dir()
         info = None
         info_file = os.path.join(d, key + ".json")
@@ -731,12 +911,15 @@ class Engine:
             cf = os.path.join(d, key + "." + fmt)
             if os.path.isfile(cf):
                 with open(cf, "rb") as f:
-                    self.emit({"type": "thumb", "k": key, "url": data_url(f.read(), fmt), "info": info})
-                return
+                    return {"type": "thumb", "k": key, "url": data_url(f.read(), fmt), "info": info}
+        st = os.stat(path)            # raises if the file vanished: caught by job_thumb
+        if getattr(st, "st_file_attributes", 0) & CLOUD_ATTRS:
+            # OneDrive online-only file: reading it would download it. Not cached, since it
+            # may be downloaded later.
+            return {"type": "thumb", "k": key, "url": None, "info": info, "cloud": True}
         if os.path.isfile(os.path.join(d, key + ".none")):
-            self.emit({"type": "thumb", "k": key, "url": None, "info": info,
-                       "render": path.lower().endswith((".stl", ".3mf"))})
-            return
+            return {"type": "thumb", "k": key, "url": None, "info": info,
+                    "render": path.lower().endswith((".stl", ".3mf"))}
         ext = os.path.splitext(path)[1].lower()
         raw, fmt = None, "png"
         if ext == ".3mf":
@@ -751,12 +934,11 @@ class Engine:
         if raw:
             with open(os.path.join(d, key + "." + fmt), "wb") as f:
                 f.write(raw)
-            self.emit({"type": "thumb", "k": key, "url": data_url(raw, fmt), "info": info})
-            return
-        render = ext in (".stl", ".3mf") and os.path.getsize(path) <= MAX_THUMB_RENDER_BYTES
+            return {"type": "thumb", "k": key, "url": data_url(raw, fmt), "info": info}
+        render = ext in (".stl", ".3mf") and st.st_size <= MAX_THUMB_RENDER_BYTES
         if not render:
             open(os.path.join(d, key + ".none"), "w").close()
-        self.emit({"type": "thumb", "k": key, "url": None, "info": info, "render": render})
+        return {"type": "thumb", "k": key, "url": None, "info": info, "render": render}
 
     def job_save_thumb(self, key, url):
         prefix = "data:image/png;base64,"
@@ -772,39 +954,32 @@ class Engine:
         d = self.thumbs_dir()
         n = 0
         for fn in os.listdir(d):
-            if re.match(r"^[0-9a-f]{20}\.(png|jpg|json|none)$", fn):
+            if THUMB_FILE_RE.match(fn):
                 os.remove(os.path.join(d, fn))
                 n += 1
         self.emit({"type": "notice", "level": "ok", "text": "Cleared %d cached thumbnail files." % n})
 
-    # ---- jobs: folder picker (own short thread, it waits for you)
-    def pick_folder(self):
-        def run():
-            try:
-                if os.name != "nt":
-                    self.emit({"type": "notice", "level": "warn", "text": "Browse only works on Windows."})
-                    return
-                script = (
-                    "Add-Type -AssemblyName System.Windows.Forms;"
-                    "$f = New-Object System.Windows.Forms.FolderBrowserDialog;"
-                    "$f.Description = 'Pick the folder that holds your 3D model files';"
-                    "$f.ShowNewFolderButton = $true;"
-                    "$o = New-Object System.Windows.Forms.Form -Property @{TopMost = $true};"
-                    "if ($f.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $f.SelectedPath }"
-                )
-                r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
-                                   capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
-                picked = (r.stdout or "").strip().splitlines()
-                picked = picked[-1].strip() if picked else ""
-                self.emit({"type": "picked", "path": picked})
-            except Exception as e:  # noqa: BLE001
-                self.emit({"type": "picked", "path": "", "error": str(e)})
-            finally:
-                with self.lock:
-                    self.busy -= 1
-        with self.lock:
-            self.busy += 1
-        threading.Thread(target=run, name="library-pick", daemon=True).start()
+    # ---- jobs: folder picker (own worker queue, it waits for you)
+    def job_pick_folder(self):
+        try:
+            if os.name != "nt":
+                self.emit({"type": "notice", "level": "warn", "text": "Browse only works on Windows."})
+                return
+            script = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$f = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                "$f.Description = 'Pick the folder that holds your 3D model files';"
+                "$f.ShowNewFolderButton = $true;"
+                "$o = New-Object System.Windows.Forms.Form -Property @{TopMost = $true};"
+                "if ($f.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $f.SelectedPath }"
+            )
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                               capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+            picked = (r.stdout or "").strip().splitlines()
+            picked = picked[-1].strip() if picked else ""
+            self.emit({"type": "picked", "path": picked})
+        except Exception as e:  # noqa: BLE001
+            self.emit({"type": "picked", "path": "", "error": str(e)})
 
     # ---- jobs: printer (Moonraker, available once ZMOD is installed)
     def moonraker(self, path, timeout=3.0):
@@ -828,6 +1003,8 @@ class Engine:
                 self.printer_base = b
                 return data
             except Exception as e:  # noqa: BLE001
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()         # an HTTPError holds the open response
                 last = e
         self.printer_base = None
         raise last
@@ -887,7 +1064,7 @@ class Engine:
         if t == "hello":
             self.put("main", "hello")
         elif t == "rescan":
-            self.put("bulk", "scan")
+            self.queue_scan()
         elif t == "add_folder":
             self.put("main", "add_folder", str(data.get("path") or ""), bool(data.get("create")))
         elif t == "remove_folder":
@@ -899,9 +1076,10 @@ class Engine:
         elif t == "thumb":
             k = str(data.get("k") or "")
             with self.lock:
-                if k in self.thumb_queued:
-                    return
-                self.thumb_queued.add(k)
+                n = self.thumb_queued.get(k, 0)
+                self.thumb_queued[k] = n + 1
+                if n:
+                    return            # already queued: that job replies once per request
             self.put("bulk", "thumb", str(data.get("path") or ""), k)
         elif t == "save_thumb":
             self.put("bulk", "save_thumb", str(data.get("k") or ""), data.get("url"))
@@ -914,7 +1092,7 @@ class Engine:
                 self.view_req = max(self.view_req, req)
             self.put("main" if purpose == "view" else "bulk", "mesh", str(data.get("path") or ""), req, purpose)
         elif t == "pick_folder":
-            self.pick_folder()
+            self.put("dialog", "pick_folder")
         elif t == "reveal":
             self.put("main", "reveal", str(data.get("path") or ""))
         elif t == "open_orca":
@@ -998,6 +1176,9 @@ table.hist tr.link:hover td { background: rgba(127,127,127,.08); }
 .bar { height: 10px; background: rgba(127,127,127,.2); border-radius: 5px; overflow: hidden; margin-top: 8px; }
 .bar div { height: 100%; background: var(--accent); }
 #toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: #333; color: #fff; padding: 8px 14px; border-radius: 6px; font-size: 13px; display: none; max-width: 80%; z-index: 50; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
+#fatal { display: none; background: #7f1d1d; color: #fff; padding: 10px 14px; font-size: 13px; line-height: 1.5; }
+.cloud { position: absolute; bottom: 6px; right: 6px; background: rgba(0,0,0,.5); color: #fff; font-size: 10px; padding: 1px 6px; border-radius: 8px; }
+.thumb { position: relative; }
 #toast.warn { background: #8a5a00; } #toast.ok { background: #1b5e20; }
 #overlay { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; z-index: 20; }
 #ov { position: absolute; inset: 24px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }
@@ -1013,6 +1194,7 @@ table.hist tr.link:hover td { background: rgba(127,127,127,.08); }
 </style></head>
 <body>
 <div id="app">
+  <div id="fatal" role="alert"></div>
   <header>
     <span class="title">Library</span>
     <nav id="nav">
@@ -1092,7 +1274,7 @@ function localBusy() { return S.thumbInFlight > 0 || Object.keys(S.meshes).lengt
 if (BRIDGE) {
   orca.onMessage(function (d) {
     if (!d || d.type !== 'batch') return;
-    if (d.error) toast(d.error, 'warn');
+    showFatal(d.error);
     for (const it of d.items || []) { try { handle(it); } catch (e) { console.error(e); } }
     schedulePoll((d.busy > 0 || localBusy()) ? 120 : 1200);
     pumpThumbs();
@@ -1114,6 +1296,7 @@ function handle(it) {
       S.thumbInFlight = Math.max(0, S.thumbInFlight - 1);
       if (it.info) S.info[it.k] = it.info;
       if (it.url) setThumb(it.k, it.url);
+      else if (it.cloud) { setThumbState(it.k, 'cloud'); }
       else if (it.render && S.settings.stl_thumbs) { S.renderQueue.push(it.k); pumpRender(); }
       else { S.thumbs[it.k] = 'none'; }
       break;
@@ -1126,8 +1309,27 @@ function handle(it) {
       break;
     case 'folder_missing': S.missingFolder = it.path; render(); break;
     case 'notice': toast(it.text, it.level); break;
-    case 'error': toast('Something went wrong (' + it.job + '): ' + it.error, 'warn'); console.error(it); break;
+    case 'error': errorToast(it); console.error(it); break;
   }
+}
+
+// Shown at the top of the page when the plugin can't run at all (e.g. no permission for threads).
+function showFatal(text) {
+  const el = document.getElementById('fatal');
+  if (!el) return;
+  if (text) { el.textContent = text; el.style.display = 'block'; }
+  else if (el.style.display !== 'none') { el.style.display = 'none'; el.textContent = ''; }
+}
+
+// Error toasts: at most one per job type every few seconds; repeats are counted and summed up.
+const errSeen = {};
+function errorToast(it) {
+  const job = it.job || 'work', now = Date.now();
+  const e = errSeen[job] || (errSeen[job] = {last: 0, more: 0});
+  if (now - e.last < 5000) { e.more++; return; }
+  const extra = e.more ? ` (and ${e.more} more like it)` : '';
+  e.last = now; e.more = 0;
+  toast('Something went wrong (' + job + '): ' + it.error + extra, 'warn');
 }
 
 let toastTimer = null;
@@ -1160,8 +1362,14 @@ function pumpThumbs() {
 }
 function thumbHtml(f) {
   const t = S.thumbs[f.k];
-  if (t && t !== 'none') return `<img src="${t}" alt="">`;
-  return `<span class="ext">${f.t === 'gcode' ? 'G-CODE' : f.t.toUpperCase()}</span>`;
+  if (t && t !== 'none' && t !== 'cloud') return `<img src="${t}" alt="">`;
+  const ext = `<span class="ext">${f.t === 'gcode' ? 'G-CODE' : f.t.toUpperCase()}</span>`;
+  return t === 'cloud' ? ext + '<span class="cloud" title="Online-only OneDrive file: no preview until it is downloaded">cloud</span>' : ext;
+}
+function setThumbState(k, state) {
+  S.thumbs[k] = state;
+  const f = S.byKey[k]; if (!f) return;
+  document.querySelectorAll(`.thumb[data-k="${k}"]`).forEach(el => { el.innerHTML = thumbHtml(f); });
 }
 function setThumb(k, url) {
   S.thumbs[k] = url;
@@ -1375,7 +1583,7 @@ function openFile(f) {
     if (inf.layer) bits.push(inf.layer + ' mm layers');
     bits.push(fmtSize(f.s), fmtDate(f.m));
     info.textContent = bits.join(' · ');
-    if (t && t !== 'none') { img.src = t; img.style.display = 'block'; ovMsg(''); }
+    if (t && t !== 'none' && t !== 'cloud') { img.src = t; img.style.display = 'block'; ovMsg(''); }
     else { img.style.display = 'none'; ovMsg('This G-code file has no preview picture. Sliced G-code has no 3D model to spin.'); }
     if (!S.info[f.k]) { askThumb(f.k); }
     return;
@@ -1540,7 +1748,7 @@ function renderSettings(main) {
     S.testingIp = true; setTimeout(() => askPrinter(true), 400);
   };
   document.getElementById('stlThumbs').onchange = e => send({type: 'set_option', key: 'stl_thumbs', value: e.target.checked});
-  document.getElementById('clearThumbs').onclick = () => { S.thumbs = {}; S.thumbAsked = new Set(); send({type: 'clear_thumbs'}); };
+  document.getElementById('clearThumbs').onclick = () => { S.thumbs = {}; S.thumbAsked = new Set(); S.thumbWait = []; S.thumbInFlight = 0; S.renderQueue = []; send({type: 'clear_thumbs'}); };
 }
 
 function matchFile(name) {
@@ -1563,7 +1771,7 @@ function renderRecent(main) {
     const f = matchFile(j.file); const t = f && S.thumbs[f.k];
     if (f && !t) askThumb(f.k);
     const label = {completed: 'Completed', cancelled: 'Cancelled', error: 'Error', in_progress: 'Printing', klippy_shutdown: 'Stopped', klippy_disconnect: 'Disconnected', server_exit: 'Interrupted'}[j.status] || j.status;
-    html += `<tr class="${f ? 'link' : ''}" data-j="${i}"><td><div class="hthumb" ${f ? `data-k="${f.k}"` : ''}>${t && t !== 'none' ? `<img src="${t}">` : ''}</div></td>
+    html += `<tr class="${f ? 'link' : ''}" data-j="${i}"><td><div class="hthumb" ${f ? `data-k="${f.k}"` : ''}>${t && t !== 'none' && t !== 'cloud' ? `<img src="${t}">` : ''}</div></td>
       <td>${esc(baseName(j.file))}${f ? '' : '<div class="muted" style="font-size:11px">not in your library folders</div>'}</td>
       <td><span class="st ${esc(j.status)}">${esc(label)}</span></td><td>${fmtDateTime(j.end || j.start)}</td><td>${fmtDur(j.duration)}</td>
       <td>${j.filament ? (j.filament / 1000).toFixed(1) + ' m' : ''}</td></tr>`;
@@ -1670,7 +1878,10 @@ class LibraryPage(orca.pages.PagesPluginCapabilityBase):
         if data.get("type") == "poll":
             self.post_message(ENGINE.drain())
             return
-        ENGINE.start()
+        # If threads couldn't be started, only retry when the tab (re)loads, so a refused
+        # permission doesn't prompt again on every click.
+        if not ENGINE.start_error or data.get("type") == "hello":
+            ENGINE.start()
         ENGINE.handle(data)
 
 
