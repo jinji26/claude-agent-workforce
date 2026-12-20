@@ -56,7 +56,8 @@ SKIP_DIRS = {"$recycle.bin", "system volume information", "node_modules", "appda
 MAX_FILES = 50000
 MAX_VIEW_BYTES = 250 * 1024 * 1024      # biggest model file the 3D view will open
 MAX_THUMB_RENDER_BYTES = 25 * 1024 * 1024  # biggest STL we draw a thumbnail for
-MAX_TRIS = 1000000                      # 3MF previews above this are thinned out
+MAX_TRIS = 500000                       # 3MF previews above this are thinned out
+MAX_STL_TRIS = 1500000                  # binary STL previews above this are thinned out
 CHUNK = 3 * 1024 * 1024                 # raw bytes per mesh message
 POLL_BUDGET = 4 * 1024 * 1024           # rough size cap per poll reply
 KEY_RE = re.compile(r"^[0-9a-f]{20}$")
@@ -247,13 +248,25 @@ def parse_model(fobj):
     objects = {}
     build = []
     cur = None
+    parent = None                 # the open <vertices> / <triangles> element
+    done = 0                      # finished children of `parent` not yet detached
+    names = {}                    # tag -> local name, so namespaced tags are split once
     for event, el in ET.iterparse(fobj, events=("start", "end")):
-        tag = local(el.tag)
+        tag = names.get(el.tag)
+        if tag is None:
+            tag = names[el.tag] = local(el.tag)
         if event == "start":
-            if tag == "vertex" and cur is not None:
-                cur["v"].extend((float(el.get("x", 0)), float(el.get("y", 0)), float(el.get("z", 0))))
-            elif tag == "triangle" and cur is not None:
-                cur["t"].extend((int(el.get("v1", 0)), int(el.get("v2", 0)), int(el.get("v3", 0))))
+            if tag == "vertex":
+                if cur is not None:
+                    g = el.get
+                    cur["v"].extend((float(g("x", 0)), float(g("y", 0)), float(g("z", 0))))
+            elif tag == "triangle":
+                if cur is not None:
+                    g = el.get
+                    cur["t"].extend((int(g("v1", 0)), int(g("v2", 0)), int(g("v3", 0))))
+            elif tag in ("vertices", "triangles"):
+                parent = el
+                done = 0
             elif tag == "object":
                 cur = {"v": array("f"), "t": array("i"), "c": []}
                 objects[el.get("id")] = cur
@@ -262,11 +275,61 @@ def parse_model(fobj):
             elif tag == "item":
                 build.append((attr(el, "objectid"), parse_tf(attr(el, "transform")), attr(el, "path")))
         else:
-            if tag == "object":
+            if tag in ("vertex", "triangle"):
+                # Detach finished children now and then, so a big mesh doesn't keep millions
+                # of (empty) Elements alive inside <vertices> / <triangles>.
+                done += 1
+                if done >= 4096 and parent is not None:
+                    parent.clear()
+                    done = 0
+                continue
+            if tag in ("vertices", "triangles"):
+                parent = None
+            elif tag == "object":
                 cur = None
-            if tag in ("vertex", "triangle", "vertices", "triangles", "component", "item", "object"):
+            if tag in ("vertices", "triangles", "component", "item", "object"):
                 el.clear()
     return objects, build
+
+
+BLOCK = 4096 * 3                          # vertex / corner numbers handled per step (keeps temp lists small)
+
+
+def transform_verts(v, m):
+    """Apply a 3MF row-vector transform (12 numbers) to a flat float32 x,y,z array."""
+    m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11 = m
+    out = array("f")
+    for s in range(0, len(v), BLOCK):
+        blk = v[s:s + BLOCK]
+        out.extend([c for x, y, z in zip(blk[0::3], blk[1::3], blk[2::3])
+                    for c in (x * m0 + y * m3 + z * m6 + m9,
+                              x * m1 + y * m4 + z * m7 + m10,
+                              x * m2 + y * m5 + z * m8 + m11)])
+    return out
+
+
+def gather_tris(tv, t, stride, out):
+    """Append the corners of every `stride`-th triangle of index array t to float32 array out.
+
+    Triangles that point past the end of the vertex list are skipped."""
+    nv = len(tv) // 3
+    n = len(t) // 3 * 3
+    if stride > 1:
+        step = 3 * stride
+        a, b, c = t[0:n:step], t[1:n:step], t[2:n:step]
+        t = array("i", [i for tri in zip(a, b, c) for i in tri])
+        n = len(t)
+    if not n:
+        return
+    vb = tv.tobytes()
+    if min(t) >= 0 and max(t) < nv:
+        for s in range(0, n, BLOCK):
+            out.frombytes(b"".join([vb[i * 12:i * 12 + 12] for i in t[s:s + BLOCK]]))
+        return
+    for s in range(0, n, BLOCK):
+        blk = t[s:s + BLOCK]
+        out.frombytes(b"".join([vb[i * 12:i * 12 + 12] for tri in zip(blk[0::3], blk[1::3], blk[2::3])
+                                if 0 <= tri[0] < nv and 0 <= tri[1] < nv and 0 <= tri[2] < nv for i in tri]))
 
 
 def read_3mf(path, max_tris=MAX_TRIS):
@@ -327,27 +390,8 @@ def read_3mf(path, max_tris=MAX_TRIS):
                 return
             v, t = o["v"], o["t"]
             if len(t):
-                if tf is not None:
-                    m = tf
-                    tv = array("f", bytes(len(v) * 4))
-                    for i in range(0, len(v), 3):
-                        x, y, zz = v[i], v[i + 1], v[i + 2]
-                        tv[i] = x * m[0] + y * m[3] + zz * m[6] + m[9]
-                        tv[i + 1] = x * m[1] + y * m[4] + zz * m[7] + m[10]
-                        tv[i + 2] = x * m[2] + y * m[5] + zz * m[8] + m[11]
-                else:
-                    tv = v
-                nv = len(tv) // 3
-                step = 3 * stride
-                for k in range(0, len(t) - 2, step):
-                    a, b, c = t[k], t[k + 1], t[k + 2]
-                    if a >= nv or b >= nv or c >= nv:
-                        continue
-                    a *= 3
-                    b *= 3
-                    c *= 3
-                    out.extend((tv[a], tv[a + 1], tv[a + 2], tv[b], tv[b + 1], tv[b + 2],
-                                tv[c], tv[c + 1], tv[c + 2]))
+                tv = transform_verts(v, tf) if tf is not None else v
+                gather_tris(tv, t, stride, out)
             for cid, ctf, cpath in o["c"]:
                 emit(cpath or model, cid, compose(ctf, tf), depth + 1)
 
@@ -359,6 +403,34 @@ def read_3mf(path, max_tris=MAX_TRIS):
     if sys.byteorder == "big":
         out.byteswap()
     return out, total, note
+
+
+def stl_binary_count(raw):
+    """Triangle count if raw looks like a binary STL (trailing bytes allowed), else None."""
+    if len(raw) < 84:
+        return None
+    n = int.from_bytes(raw[80:84], "little")
+    if 84 + n * 50 > len(raw):
+        return None
+    head = bytes(raw[:1024])
+    if head[:5].lower() == b"solid" and b"facet" in head and \
+            all(32 <= c < 127 or c in (9, 10, 13) for c in head):
+        return None               # an ASCII STL whose byte count happens to fit
+    return n
+
+
+def thin_stl(raw, max_tris=MAX_STL_TRIS):
+    """Big binary STL -> (bytes, note). Keeps every k-th triangle and writes a valid
+    binary STL with the corrected count; smaller or ASCII files come back unchanged."""
+    n = stl_binary_count(raw)
+    if n is None or n <= max_tris:
+        return raw, ""
+    k = -(-n // max_tris)
+    keep = -(-n // k)
+    mv = memoryview(raw)
+    body = b"".join([mv[o:o + 50] for o in range(84, 84 + n * 50, 50 * k)])
+    out = bytes(raw[:80]) + keep.to_bytes(4, "little") + body
+    return out, "Showing a simplified preview: about 1 in %d of %d triangles." % (k, n)
 
 
 def _str_list(v):
@@ -397,6 +469,41 @@ def clean_settings(data):
     return out, extra, bad
 
 
+def walk_files(root):
+    """Like os.walk (top-down, sub-folders in name order, links to folders not followed),
+    but yields (folder, [DirEntry of the non-folder entries]) so the caller can use
+    DirEntry.stat(), which needs no extra disk access on Windows. Hidden folders (".name")
+    and SKIP_DIRS are left out; folders that can't be listed are skipped."""
+    stack = [root]
+    while stack:
+        top = stack.pop()
+        files, subdirs = [], []
+        try:
+            with os.scandir(top) as it:
+                for ent in it:
+                    try:
+                        is_dir = ent.is_dir()
+                    except OSError:
+                        is_dir = False
+                    if not is_dir:
+                        files.append(ent)
+                        continue
+                    name = ent.name
+                    if name.startswith(".") or name.lower() in SKIP_DIRS:
+                        continue
+                    try:
+                        link = ent.is_symlink() or (hasattr(ent, "is_junction") and ent.is_junction())
+                    except OSError:
+                        link = True
+                    if not link:
+                        subdirs.append(name)
+        except OSError:
+            continue
+        yield top, files
+        for name in sorted(subdirs, reverse=True):
+            stack.append(os.path.join(top, name))
+
+
 # --------------------------------------------------------------------------
 # the library engine (shared by the page; runs work on background threads)
 # --------------------------------------------------------------------------
@@ -427,6 +534,9 @@ class Engine:
         self.thumb_queued = {}        # key -> number of page requests waiting for that thumb
         self.net_queued = set()
         self.view_req = 0
+        self.readers = collections.OrderedDict()  # mesh req -> pending reader, sent by drain()
+        self.mesh_jobs = set()        # mesh reqs queued or running
+        self.mesh_cancelled = set()   # of those, the ones the page cancelled
         self.printer_base = None
         self.stop = threading.Event()
 
@@ -460,8 +570,41 @@ class Engine:
             items.append(self.out.popleft())
             used += size
         with self.lock:
-            busy = self.busy + len(self.out)
+            if not self.out:
+                used = self.drain_meshes(items, used)
+            busy = self.busy + len(self.out) + len(self.readers)
         return {"type": "batch", "items": items, "busy": busy, "error": self.start_error}
+
+    def drain_meshes(self, items, used):
+        """Add the next pieces of pending meshes to a reply (view requests first). Called with
+        the lock held. Only encodes what fits, so a big model isn't held as base64 all at once."""
+        order = sorted(self.readers, key=lambda r: self.readers[r]["purpose"] != "view")
+        for req in order:
+            rd = self.readers[req]
+            while True:
+                if rd["i"] < 0:
+                    it = {"type": "mesh_begin", "req": req, "kind": rd["kind"], "chunks": rd["n"],
+                          "bytes": len(rd["raw"]), "note": rd["note"]}
+                    size = self.item_size(it)
+                elif rd["i"] < rd["n"]:
+                    size = 4 * (-(-min(CHUNK, len(rd["raw"]) - rd["i"] * CHUNK) // 3)) + 140
+                    it = None
+                else:
+                    it = {"type": "mesh_done", "req": req}
+                    size = 100
+                if items and used + size > POLL_BUDGET:
+                    return used
+                if it is None:
+                    i = rd["i"]
+                    part = rd["raw"][i * CHUNK:(i + 1) * CHUNK]
+                    it = {"type": "mesh_chunk", "req": req, "i": i, "b64": base64.b64encode(part).decode("ascii")}
+                items.append(it)
+                used += size
+                if it["type"] == "mesh_done":
+                    del self.readers[req]
+                    break
+                rd["i"] += 1
+        return used
 
     def ensure_storage(self):
         if self.storage:
@@ -712,7 +855,19 @@ class Engine:
         self.send_settings()
 
     def job_mesh(self, path, req, purpose):
-        if purpose == "view" and req < self.view_req:
+        try:
+            self._mesh(path, req, purpose)
+        finally:
+            with self.lock:
+                self.mesh_jobs.discard(req)
+                self.mesh_cancelled.discard(req)
+
+    def mesh_dropped(self, req, purpose):
+        with self.lock:
+            return req in self.mesh_cancelled or (purpose == "view" and req < self.view_req)
+
+    def _mesh(self, path, req, purpose):
+        if self.mesh_dropped(req, purpose):
             return
         if not self.allowed(path):
             self.emit({"type": "mesh_error", "req": req, "error": "That file isn't in your library folders."})
@@ -727,6 +882,7 @@ class Engine:
         if ext == ".stl":
             with open(path, "rb") as f:
                 raw = f.read()
+            raw, note = thin_stl(raw)
             kind = "stl"
         elif ext == ".3mf":
             arr, total, note = read_3mf(path)
@@ -735,18 +891,17 @@ class Engine:
                            "error": "No model shapes were found in this 3MF."})
                 return
             raw = arr.tobytes()
+            del arr
             kind = "f32"
         else:
             self.emit({"type": "mesh_error", "req": req, "error": "Only STL and 3MF files have a 3D view."})
             return
-        if purpose == "view" and req < self.view_req:
-            return
-        n = max(1, -(-len(raw) // CHUNK))
-        self.emit({"type": "mesh_begin", "req": req, "kind": kind, "chunks": n, "bytes": len(raw), "note": note})
-        for i in range(n):
-            part = raw[i * CHUNK:(i + 1) * CHUNK]
-            self.emit({"type": "mesh_chunk", "req": req, "i": i, "b64": base64.b64encode(part).decode("ascii")})
-        self.emit({"type": "mesh_done", "req": req})
+        with self.lock:
+            if self.mesh_dropped(req, purpose):
+                return
+            # drain() sends mesh_begin, the chunks and mesh_done from here, a few per poll.
+            self.readers[req] = {"purpose": purpose, "kind": kind, "note": note, "raw": raw,
+                                 "n": max(1, -(-len(raw) // CHUNK)), "i": -1}
 
     def job_reveal(self, path):
         if not self.allowed(path):
@@ -819,11 +974,11 @@ class Engine:
                 self.emit({"type": "notice", "level": "warn",
                            "text": "Can't open %s. Is the drive connected?" % root})
                 continue
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d.lower() not in SKIP_DIRS)
+            for dirpath, entries in walk_files(root):
                 rel = os.path.relpath(dirpath, root)
                 rel = "" if rel == "." else rel
-                for fn in filenames:
+                for ent in entries:
+                    fn = ent.name
                     kind = MODEL_EXTS.get(os.path.splitext(fn)[1].lower())
                     if not kind:
                         continue
@@ -832,7 +987,7 @@ class Engine:
                     if nk in seen:
                         continue
                     try:
-                        st = os.stat(full)
+                        st = ent.stat()       # cached from the folder listing on Windows
                     except OSError:
                         continue
                     seen.add(nk)
@@ -1088,9 +1243,21 @@ class Engine:
         elif t == "mesh":
             req = int(data.get("req") or 0)
             purpose = "thumb" if data.get("purpose") == "thumb" else "view"
-            if purpose == "view":
-                self.view_req = max(self.view_req, req)
+            with self.lock:
+                if purpose == "view":
+                    self.view_req = max(self.view_req, req)
+                    for r in [r for r, rd in self.readers.items() if rd["purpose"] == "view" and r < req]:
+                        del self.readers[r]   # an older view still being sent: no longer wanted
+                self.mesh_jobs.add(req)
             self.put("main" if purpose == "view" else "bulk", "mesh", str(data.get("path") or ""), req, purpose)
+        elif t == "cancel_mesh":
+            try:
+                req = int(data.get("req") or 0)
+            except (TypeError, ValueError):
+                return
+            with self.lock:
+                if self.readers.pop(req, None) is None and req in self.mesh_jobs:
+                    self.mesh_cancelled.add(req)   # still loading: the job drops it when done
         elif t == "pick_folder":
             self.put("dialog", "pick_folder")
         elif t == "reveal":
@@ -1255,6 +1422,7 @@ const S = {
   settings: {folders: [], favorites: [], printer_ip: '', stl_thumbs: true, sort: 'newest'},
   storage: '', version: '', sugg: null,
   files: [], byKey: {}, scanning: false, scanned: false, truncated: false,
+  pending: null, pendingByKey: null, lastScanAt: 0,
   view: 'all', filter: 'all', q: '', shown: 240,
   thumbs: {}, info: {}, thumbAsked: new Set(), thumbWait: [], thumbInFlight: 0,
   renderQueue: [], renderBusy: false,
@@ -1289,9 +1457,21 @@ function handle(it) {
       document.getElementById('sort').value = S.settings.sort || 'newest';
       updatePill(); render(); break;
     case 'suggestions': S.sugg = it.s; render(); break;
-    case 'scan_begin': S.scanning = true; S.files = []; S.byKey = {}; S.truncated = false; setScanState(); render(); break;
-    case 'scan_files': for (const f of it.files) { S.files.push(f); S.byKey[f.k] = f; } setScanState(); renderSoon(); break;
-    case 'scan_done': S.scanning = false; S.scanned = true; S.truncated = !!it.truncated; setScanState(); render(); break;
+    // A rescan fills a pending list and the old list stays on screen until scan_done.
+    // The first scan (or one re-sent after a reload) fills the shown list as it goes.
+    case 'scan_begin':
+      S.scanning = true; S.pending = []; S.pendingByKey = {};
+      if (!S.scanned) { S.files = S.pending; S.byKey = S.pendingByKey; S.truncated = false; }
+      setScanState(); render(); break;
+    case 'scan_files':
+      if (!S.pending) { S.pending = []; S.pendingByKey = {}; }
+      for (const f of it.files) { S.pending.push(f); S.pendingByKey[f.k] = f; }
+      setScanState(); if (S.files === S.pending) renderSoon(); break;
+    case 'scan_done':
+      if (S.pending) { S.files = S.pending; S.byKey = S.pendingByKey; }
+      S.pending = null; S.pendingByKey = null;
+      S.scanning = false; S.scanned = true; S.truncated = !!it.truncated; S.lastScanAt = Date.now();
+      setScanState(); render(); break;
     case 'thumb':
       S.thumbInFlight = Math.max(0, S.thumbInFlight - 1);
       if (it.info) S.info[it.k] = it.info;
@@ -1339,7 +1519,7 @@ function toast(text, level) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.style.display = 'none', level === 'warn' ? 7000 : 3500);
 }
 function setScanState() {
-  document.getElementById('scanState').innerHTML = S.scanning ? `<span class="spin"></span> Looking for files… ${S.files.length}` : '';
+  document.getElementById('scanState').innerHTML = S.scanning ? `<span class="spin"></span> Looking for files… ${(S.pending || S.files).length}` : '';
 }
 let renderTimer = null;
 function renderSoon() { if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; render(); }, 300); }
@@ -1384,6 +1564,12 @@ function requestMesh(path, purpose, cb) {
   schedulePoll(60);
   return req;
 }
+// Stop a mesh request: Python drops what it hasn't sent yet, and late pieces are ignored.
+function cancelMesh(req) {
+  if (!req || !S.meshes[req]) return;
+  delete S.meshes[req];
+  send({type: 'cancel_mesh', req});
+}
 function b64ToBytes(b64) { const s = atob(b64); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
 function meshMsg(it) {
   const m = S.meshes[it.req]; if (!m) return;
@@ -1401,10 +1587,17 @@ function meshMsg(it) {
   }
 }
 function parseSTL(u8) {
+  // ASCII if it starts with "solid", says "facet" early on and the start is all printable.
+  function looksAscii() {
+    const n = Math.min(u8.length, 1024);
+    for (let i = 0; i < n; i++) { const c = u8[i]; if ((c < 32 || c > 126) && c !== 9 && c !== 10 && c !== 13) return false; }
+    const head = String.fromCharCode.apply(null, u8.subarray(0, n));
+    return /^solid/i.test(head) && head.indexOf('facet') >= 0;
+  }
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   if (u8.length >= 84) {
     const n = dv.getUint32(80, true);
-    if (84 + n * 50 === u8.length) {
+    if (84 + n * 50 <= u8.length && !looksAscii()) {   // bytes after the last triangle are ignored
       const pos = new Float32Array(n * 9);
       for (let i = 0; i < n; i++) {
         const o = 84 + i * 50 + 12;
@@ -1547,8 +1740,9 @@ function pumpRender() {
     }
   } catch (e) { S.renderQueue = []; return; }
   S.renderBusy = true;
-  const guard = setTimeout(() => { S.renderBusy = false; pumpRender(); }, 60000);
-  requestMesh(f.p, 'thumb', (pos, err) => {
+  let req = 0;
+  const guard = setTimeout(() => { cancelMesh(req); S.thumbs[k] = 'none'; S.renderBusy = false; pumpRender(); }, 60000);
+  req = requestMesh(f.p, 'thumb', (pos, err) => {
     clearTimeout(guard);
     if (pos && pos.length) {
       try {
@@ -1565,6 +1759,7 @@ function pumpRender() {
 let viewer = null;
 function ovMsg(html) { const m = document.getElementById('ovmsg'); m.innerHTML = html || ''; m.style.display = html ? 'block' : 'none'; }
 function openFile(f) {
+  cancelMesh(S.currentReq); S.currentReq = 0;
   S.current = f;
   document.getElementById('overlay').style.display = 'block';
   document.getElementById('ovtitle').textContent = f.n;
@@ -1603,7 +1798,7 @@ function openFile(f) {
   });
   S.currentReq = req;
 }
-function closeOverlay() { document.getElementById('overlay').style.display = 'none'; S.current = null; S.currentReq = 0; }
+function closeOverlay() { cancelMesh(S.currentReq); document.getElementById('overlay').style.display = 'none'; S.current = null; S.currentReq = 0; }
 function updateOvStar() {
   const b = document.getElementById('ovstar'); if (!S.current) return;
   const on = favSet.has(S.current.p); b.textContent = on ? '★ Favorite' : '☆ Favorite';
@@ -1843,6 +2038,13 @@ document.querySelectorAll('.chip').forEach(c => c.onclick = () => {
 });
 document.getElementById('sort').onchange = e => { S.settings.sort = e.target.value; send({type: 'set_option', key: 'sort', value: e.target.value}); render(); };
 document.getElementById('rescan').onclick = () => send({type: 'rescan'});
+// Coming back to the tab after a while: look for new or changed files.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !BRIDGE) return;
+  if (S.scanned && !S.scanning && (S.settings.folders || []).length && Date.now() - S.lastScanAt > 60000) {
+    S.lastScanAt = Date.now(); send({type: 'rescan'}); schedulePoll(120);
+  }
+});
 document.getElementById('main').addEventListener('click', e => {
   const star = e.target.closest('[data-star]');
   if (star) { e.stopPropagation(); const f = S.byKey[star.dataset.star]; if (f) toggleFav(f.p); return; }
