@@ -3,7 +3,7 @@
 # name = "Library"
 # description = "A Library tab for your STL, 3MF and G-code files: search, thumbnails, a 3D view, favorites, recently printed and printer status (Moonraker / ZMOD)."
 # author = "James W (built with Claude)"
-# version = "0.1.0"
+# version = "0.2.0"
 # ///
 """Library: a file library tab for OrcaSlicer.
 
@@ -34,6 +34,7 @@ import collections
 import hashlib
 import json
 import os
+import posixpath
 import queue
 import re
 import subprocess
@@ -41,6 +42,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from array import array
@@ -48,7 +50,7 @@ import xml.etree.ElementTree as ET
 
 import orca
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 MODEL_EXTS = {".stl": "stl", ".3mf": "3mf", ".gcode": "gcode", ".gco": "gcode", ".g": "gcode"}
 SKIP_DIRS = {"$recycle.bin", "system volume information", "node_modules", "appdata",
@@ -62,16 +64,22 @@ CHUNK = 3 * 1024 * 1024                 # raw bytes per mesh message
 POLL_BUDGET = 4 * 1024 * 1024           # rough size cap per poll reply
 KEY_RE = re.compile(r"^[0-9a-f]{20}$")
 THUMB_FILE_RE = re.compile(r"^([0-9a-f]{20})\.(png|jpg|json|none)$")
+HTHUMB_FILE_RE = re.compile(r"^h_([0-9a-f]{20})\.(png|jpg)$")   # printer-side thumbnails
+API_KEY_RE = re.compile(r"^[\x21-\x7e]{0,256}$")      # printable, no spaces: safe as a header
+MAX_PRINTER_THUMB = 2 * 1024 * 1024
+UPLOAD_CHUNK = 1024 * 1024              # bytes read from the G-code file per upload step
+READY_STATES = ("standby", "complete", "cancelled", "error")   # printer states that may start a print
 GCODE_TAIL = 1024 * 1024                # bytes read from the end of a G-code file for its info
 # Windows file attributes of OneDrive "online-only" placeholders: OFFLINE, RECALL_ON_OPEN,
 # RECALL_ON_DATA_ACCESS. Opening such a file makes Windows download it, so we leave it alone.
 CLOUD_ATTRS = 0x1000 | 0x40000 | 0x400000
-SORTS = ("newest", "name", "size", "folder")
+SORTS = ("newest", "name", "size", "folder", "printed")
 
 DEFAULT_SETTINGS = {
     "folders": [],
     "favorites": [],
     "printer_ip": "",
+    "moonraker_api_key": "",
     "stl_thumbs": True,
     "sort": "newest",
 }
@@ -443,6 +451,7 @@ SETTING_CHECKS = {
     "folders": _str_list,
     "favorites": _str_list,
     "printer_ip": lambda v: v if isinstance(v, str) else None,
+    "moonraker_api_key": lambda v: v.strip() if isinstance(v, str) and API_KEY_RE.match(v.strip()) else None,
     "stl_thumbs": lambda v: v if isinstance(v, bool) else None,
     "sort": lambda v: v if isinstance(v, str) and v in SORTS else None,
 }
@@ -538,6 +547,8 @@ class Engine:
         self.mesh_jobs = set()        # mesh reqs queued or running
         self.mesh_cancelled = set()   # of those, the ones the page cancelled
         self.printer_base = None
+        self.uploading = False        # a G-code upload is queued or running
+        self.hthumb_paths = {}        # printer thumbnail key -> path under the printer's gcodes folder
         self.stop = threading.Event()
 
     # ---- plumbing
@@ -845,6 +856,15 @@ class Engine:
                     return
                 self.settings["printer_ip"] = v
                 self.printer_base = None
+            elif key == "moonraker_api_key":
+                v = str(value or "").strip()
+                if not API_KEY_RE.match(v):
+                    self.emit({"type": "notice", "level": "warn",
+                               "text": "That API key has spaces or unusual characters, so it wasn't saved. "
+                                       "Copy it again exactly as Moonraker shows it."})
+                    return
+                self.settings["moonraker_api_key"] = v
+                self.printer_base = None
             elif key == "stl_thumbs":
                 self.settings["stl_thumbs"] = bool(value)
             elif key == "sort" and value in SORTS:
@@ -1105,11 +1125,37 @@ class Engine:
         with open(os.path.join(self.thumbs_dir(), key + ".png"), "wb") as f:
             f.write(raw)
 
+    def job_save_dims(self, key, dims):
+        """Store a model's size (from the page's 3D view) next to its cached thumbnail."""
+        if not KEY_RE.match(key or "") or not isinstance(dims, list) or len(dims) != 3:
+            return
+        try:
+            dims = [round(float(v), 1) for v in dims]
+        except (TypeError, ValueError):
+            return
+        if not all(0 <= v <= 100000 for v in dims):   # also drops NaN
+            return
+        info_file = os.path.join(self.thumbs_dir(), key + ".json")
+        info = {}
+        if os.path.isfile(info_file):
+            try:
+                with open(info_file, "r", encoding="utf-8") as f:
+                    info = json.load(f)
+            except Exception:  # noqa: BLE001
+                info = {}
+            if not isinstance(info, dict):
+                info = {}
+        info["dims"] = dims
+        tmp = info_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(info, f)
+        os.replace(tmp, info_file)
+
     def job_clear_thumbs(self):
         d = self.thumbs_dir()
         n = 0
         for fn in os.listdir(d):
-            if THUMB_FILE_RE.match(fn):
+            if THUMB_FILE_RE.match(fn) or HTHUMB_FILE_RE.match(fn):
                 os.remove(os.path.join(d, fn))
                 n += 1
         self.emit({"type": "notice", "level": "ok", "text": "Cleared %d cached thumbnail files." % n})
@@ -1137,7 +1183,21 @@ class Engine:
             self.emit({"type": "picked", "path": "", "error": str(e)})
 
     # ---- jobs: printer (Moonraker, available once ZMOD is installed)
+    def api_headers(self, extra=None):
+        h = {"Accept": "application/json"}
+        key = self.settings.get("moonraker_api_key") or ""
+        if key:
+            h["X-Api-Key"] = key
+        if extra:
+            h.update(extra)
+        return h
+
+    @staticmethod
+    def opener():
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     def moonraker(self, path, timeout=3.0):
+        """GET a Moonraker URL and return its JSON, trying the usual ports. Read-only requests only."""
         host = self.settings.get("printer_ip") or ""
         if not host:
             raise LookupError("no printer address set")
@@ -1148,11 +1208,12 @@ class Engine:
             bases.append("http://%s" % host)
         else:
             bases += ["http://%s:7125" % host, "http://%s" % host]
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = self.opener()
         last = None
+        auth = None
         for b in dict.fromkeys(bases):
             try:
-                req = urllib.request.Request(b + path, headers={"Accept": "application/json"})
+                req = urllib.request.Request(b + path, headers=self.api_headers())
                 with opener.open(req, timeout=timeout) as r:
                     data = json.loads(r.read().decode("utf-8", "replace"))
                 self.printer_base = b
@@ -1160,15 +1221,57 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()         # an HTTPError holds the open response
+                    if e.code in (401, 403):
+                        auth = e      # the printer answered but wants a key: that's the useful error
                 last = e
         self.printer_base = None
-        raise last
+        raise auth or last
+
+    def request_once(self, method, path, data=None, headers=None, timeout=10.0):
+        """One request to the printer address that last answered (never retried, so a POST
+        can't happen twice). Returns the raw response body."""
+        base = self.printer_base
+        if not base:
+            raise LookupError("no printer address set")
+        req = urllib.request.Request(base + path, data=data, method=method, headers=self.api_headers(headers))
+        try:
+            with self.opener().open(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                e.moonraker_message = self.http_error_message(e)
+            finally:
+                e.close()
+            raise
+
+    @staticmethod
+    def http_error_message(e):
+        try:
+            body = json.loads(e.read(65536).decode("utf-8", "replace"))
+            err = body.get("error")
+            msg = err.get("message") if isinstance(err, dict) else err
+            return str(msg) if msg else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def printer_state(self):
+        """Ask the printer what it's doing right now ('standby', 'printing', ...)."""
+        data = self.moonraker("/printer/objects/query?print_stats=state", timeout=5.0)
+        st = (data.get("result") or {}).get("status") or {}
+        return (st.get("print_stats") or {}).get("state") or "unknown"
+
+    @staticmethod
+    def is_auth_error(e):
+        return isinstance(e, urllib.error.HTTPError) and e.code in (401, 403)
 
     def friendly_net_error(self, e):
         if isinstance(e, LookupError):
             return "noip", "Add your printer's address in Settings to see this."
-        return "offline", ("Can't reach the printer at %s. This works once ZMOD is installed "
-                           "(Step 1 of your guide) and the printer is on." % self.settings.get("printer_ip"))
+        if self.is_auth_error(e):
+            return "offline", ("The printer asked for a password/API key. If you turned on a login for "
+                               "Moonraker, paste its API key in Settings under Printer.")
+        return "offline", ("Can't reach the printer. Check it's on and the address is right. "
+                           "ZMOD must be installed for printer features.")
 
     def job_printer(self):
         try:
@@ -1191,27 +1294,233 @@ class Engine:
                        "bed": bed.get("temperature"), "bed_target": bed.get("target"), "at": time.time()})
         except Exception as e:  # noqa: BLE001
             code, text = self.friendly_net_error(e)
-            self.emit({"type": "printer", "ok": False, "code": code, "text": text, "detail": str(e)})
+            self.emit({"type": "printer", "ok": False, "code": code, "text": text, "detail": str(e),
+                       "auth": self.is_auth_error(e)})
         finally:
             with self.lock:
                 self.net_queued.discard("printer")
 
+    @staticmethod
+    def best_thumbnail(meta):
+        """Relative path of the largest thumbnail in a history job's metadata, or ''."""
+        best, area = "", -1
+        thumbs = meta.get("thumbnails") if isinstance(meta, dict) else None
+        for t in thumbs if isinstance(thumbs, list) else []:
+            if not isinstance(t, dict) or not isinstance(t.get("relative_path"), str):
+                continue
+            try:
+                a = int(t.get("width") or 0) * int(t.get("height") or 0)
+            except (TypeError, ValueError):
+                a = 0
+            if a > area:
+                best, area = t["relative_path"], a
+        return best
+
     def job_history(self):
         try:
             data = self.moonraker("/server/history/list?limit=60&order=desc", timeout=5.0)
+            host = self.settings.get("printer_ip") or ""
             jobs = []
+            paths = {}
             for j in (data.get("result") or {}).get("jobs") or []:
-                jobs.append({"file": j.get("filename") or "", "status": j.get("status") or "",
+                fn = j.get("filename") or ""
+                meta = j.get("metadata") if isinstance(j.get("metadata"), dict) else {}
+                hk = ""
+                rel = self.best_thumbnail(meta)
+                if fn and rel:
+                    tpath = posixpath.normpath(posixpath.join(posixpath.dirname(fn), rel))
+                    if not tpath.startswith(("../", "/")) and tpath != "..":
+                        hk = hashlib.sha1(("%s|%s|%s" % (host, tpath, meta.get("modified") or ""))
+                                          .encode("utf-8", "replace")).hexdigest()[:20]
+                        paths[hk] = tpath
+                jobs.append({"file": fn, "status": j.get("status") or "",
                              "start": j.get("start_time"), "end": j.get("end_time"),
                              "duration": j.get("print_duration") or j.get("total_duration") or 0,
-                             "filament": j.get("filament_used") or 0})
+                             "filament": j.get("filament_used") or 0,
+                             "exists": j.get("exists") is True, "hk": hk})
+            with self.lock:
+                self.hthumb_paths = paths
             self.emit({"type": "history", "ok": True, "jobs": jobs})
+            self.prune_printer_thumbs(set(paths))
         except Exception as e:  # noqa: BLE001
             code, text = self.friendly_net_error(e)
-            self.emit({"type": "history", "ok": False, "code": code, "text": text, "detail": str(e)})
+            self.emit({"type": "history", "ok": False, "code": code, "text": text, "detail": str(e),
+                       "auth": self.is_auth_error(e)})
         finally:
             with self.lock:
                 self.net_queued.discard("history")
+
+    def prune_printer_thumbs(self, keep):
+        """Delete cached printer thumbnails (plugin storage only) no longer in the history."""
+        d = os.path.join(self.storage, "thumbs")
+        if not os.path.isdir(d):
+            return
+        for fn in os.listdir(d):
+            m = HTHUMB_FILE_RE.match(fn)
+            if m and m.group(1) not in keep:
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+
+    def job_printer_thumbs(self, keys):
+        """Send the printer's own thumbnail for each history key, one 'hthumb' item each
+        (from the cache when we have it). Every key asked for gets exactly one reply."""
+        d = self.thumbs_dir()
+        give_up = False
+        for k in keys:
+            url = None
+            try:
+                with self.lock:
+                    tpath = self.hthumb_paths.get(k)
+                if tpath and KEY_RE.match(k):
+                    for fmt in ("png", "jpg"):
+                        cf = os.path.join(d, "h_%s.%s" % (k, fmt))
+                        if os.path.isfile(cf):
+                            with open(cf, "rb") as f:
+                                url = data_url(f.read(), fmt)
+                            break
+                    if url is None and not give_up:
+                        url = self.fetch_printer_thumb(k, tpath, d)
+            except urllib.error.HTTPError:
+                url = None            # that one picture is missing: try the others
+            except Exception:  # noqa: BLE001
+                url = None
+                give_up = True        # printer slow or gone: don't wait on each of the rest
+            self.emit({"type": "hthumb", "k": k, "url": url})
+
+    def fetch_printer_thumb(self, k, tpath, d):
+        if not self.printer_base:
+            self.printer_state()      # finds which address answers
+        raw = self.request_once("GET", "/server/files/gcodes/" + urllib.parse.quote(tpath, safe="/"),
+                                timeout=5.0)
+        if len(raw) > MAX_PRINTER_THUMB:
+            return None
+        if raw.startswith(b"\x89PNG"):
+            fmt = "png"
+        elif raw.startswith(b"\xff\xd8"):
+            fmt = "jpg"
+        else:
+            return None
+        tmp = os.path.join(d, "h_%s.%s.tmp" % (k, fmt))
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, os.path.join(d, "h_%s.%s" % (k, fmt)))
+        return data_url(raw, fmt)
+
+    # ---- jobs: sending G-code to the printer and starting prints (net worker)
+    def job_upload(self, path, then_print):
+        """Copy a G-code file from the library to the printer. Only reads the file. Never
+        starts a print: with then_print the page asks you to confirm first."""
+        name = os.path.basename(path)
+        reply = {"type": "upload_done", "ok": False, "path": path, "name": name, "print": bool(then_print)}
+        try:
+            if MODEL_EXTS.get(os.path.splitext(path)[1].lower()) != "gcode":
+                reply["text"] = "Only G-code files can be sent to the printer. Slice the model in Orca first."
+                return
+            if not self.allowed(path) or not os.path.isfile(path):
+                reply["text"] = "That file isn't in your library folders any more."
+                return
+            try:
+                self.printer_state()  # finds the printer (and checks the API key) before sending
+            except Exception as e:  # noqa: BLE001
+                reply["text"] = self.friendly_net_error(e)[1]
+                return
+            size = os.path.getsize(path)
+            boundary = "----orcalibrary" + hashlib.sha1(os.urandom(16)).hexdigest()
+            safe = name.replace('"', "_").replace("\r", "_").replace("\n", "_")
+            pre = ("--%s\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\ngcodes\r\n"
+                   "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+                   "Content-Type: application/octet-stream\r\n\r\n" % (boundary, boundary, safe)).encode("utf-8")
+            post = ("\r\n--%s--\r\n" % boundary).encode("ascii")
+            progress = {"sent": 0, "at": 0.0}
+
+            def body():
+                yield pre
+                with open(path, "rb") as f:
+                    while True:
+                        part = f.read(UPLOAD_CHUNK)
+                        if not part:
+                            break
+                        progress["sent"] += len(part)
+                        now = time.time()
+                        if now - progress["at"] >= 0.5:
+                            progress["at"] = now
+                            self.emit({"type": "upload_progress", "path": path, "name": name,
+                                       "sent": progress["sent"], "total": size})
+                        yield part
+                yield post
+
+            self.emit({"type": "upload_progress", "path": path, "name": name, "sent": 0, "total": size})
+            headers = {"Content-Type": "multipart/form-data; boundary=%s" % boundary,
+                       "Content-Length": str(len(pre) + size + len(post))}
+            try:
+                raw = self.request_once("POST", "/server/files/upload", data=body(), headers=headers,
+                                        timeout=60.0)
+            except urllib.error.HTTPError as e:
+                if self.is_auth_error(e):
+                    reply["text"] = self.friendly_net_error(e)[1]
+                else:
+                    reply["text"] = "The printer didn't accept the file%s." % (
+                        ": " + e.moonraker_message if getattr(e, "moonraker_message", "") else " (%s)" % e.code)
+                return
+            except Exception as e:  # noqa: BLE001
+                reply["text"] = "Sending stopped part way: %s. Nothing was printed." % e
+                return
+            if progress["sent"] != size:
+                reply["text"] = "The file changed while it was being sent. Try again."
+                return
+            remote = name
+            try:
+                item = (json.loads(raw.decode("utf-8", "replace")).get("result") or {}).get("item") or {}
+                if isinstance(item.get("path"), str) and item["path"]:
+                    remote = item["path"]
+            except Exception:  # noqa: BLE001
+                pass
+            reply.update({"ok": True, "remote": remote, "size": size})
+        finally:
+            with self.lock:
+                self.uploading = False
+            self.emit(reply)
+
+    def job_start_print(self, filename):
+        """Start printing a file that's already on the printer. Runs only after you confirmed
+        in the page. Checks the printer is idle first, and never retries."""
+        name = posixpath.basename(filename)
+        try:
+            try:
+                state = self.printer_state()
+            except Exception as e:  # noqa: BLE001
+                self.emit({"type": "notice", "level": "warn",
+                           "text": "Didn't start the print. " + self.friendly_net_error(e)[1]})
+                return
+            if state not in READY_STATES:
+                what = {"printing": "printing something", "paused": "paused in the middle of a print"}.get(
+                    state, "busy (%s)" % state)
+                self.emit({"type": "notice", "level": "warn",
+                           "text": "Didn't start %s: the printer is %s. Wait until it's finished." % (name, what)})
+                return
+            try:
+                self.request_once("POST", "/printer/print/start?" + urllib.parse.urlencode({"filename": filename}),
+                                  data=b"", timeout=10.0)
+            except urllib.error.HTTPError as e:
+                if self.is_auth_error(e):
+                    text = self.friendly_net_error(e)[1]
+                else:
+                    text = getattr(e, "moonraker_message", "") or "error %s" % e.code
+                self.emit({"type": "notice", "level": "warn",
+                           "text": "The printer didn't start %s: %s" % (name, text)})
+                return
+            except Exception:  # noqa: BLE001
+                self.emit({"type": "notice", "level": "warn",
+                           "text": "The printer didn't answer in time, so it may or may not have started "
+                                   "%s. Check the Printer page before trying again." % name})
+                return
+            self.emit({"type": "notice", "level": "ok", "text": "Printing %s." % name})
+            self.emit({"type": "print_started", "filename": filename})
+        finally:
+            with self.lock:
+                self.net_queued.discard("start_print")
 
     # ---- dispatch from the page (UI thread: keep it quick)
     def handle(self, data):
@@ -1238,6 +1547,8 @@ class Engine:
             self.put("bulk", "thumb", str(data.get("path") or ""), k)
         elif t == "save_thumb":
             self.put("bulk", "save_thumb", str(data.get("k") or ""), data.get("url"))
+        elif t == "save_dims":
+            self.put("bulk", "save_dims", str(data.get("k") or ""), data.get("dims"))
         elif t == "clear_thumbs":
             self.put("bulk", "clear_thumbs")
         elif t == "mesh":
@@ -1270,6 +1581,31 @@ class Engine:
                     return
                 self.net_queued.add(t)
             self.put("net", t)
+        elif t == "printer_thumbs":
+            keys = data.get("keys")
+            keys = [str(k) for k in keys[:100]] if isinstance(keys, list) else []
+            if keys:
+                self.put("net", "printer_thumbs", keys)
+        elif t == "upload":
+            with self.lock:
+                if self.uploading:
+                    self.emit({"type": "notice", "level": "warn",
+                               "text": "Already sending a file to the printer. Wait for it to finish."})
+                    return
+                self.uploading = True
+            self.put("net", "upload", str(data.get("path") or ""), bool(data.get("print")))
+        elif t == "start_print":
+            fn = str(data.get("filename") or "").replace("\\", "/")
+            parts = fn.split("/")
+            if (not fn or len(fn) > 1024 or fn.startswith("/") or ".." in parts
+                    or MODEL_EXTS.get(posixpath.splitext(fn)[1].lower()) != "gcode"):
+                self.emit({"type": "notice", "level": "warn", "text": "That doesn't look like a G-code file on the printer."})
+                return
+            with self.lock:
+                if "start_print" in self.net_queued:
+                    return
+                self.net_queued.add("start_print")
+            self.put("net", "start_print", fn)
 
 
 ENGINE = Engine()
@@ -1294,8 +1630,8 @@ nav button:hover:not(.on) { background: rgba(127,127,127,.15); }
 #pill { font-size: 12px; color: var(--muted); padding: 3px 8px; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; white-space: nowrap; }
 #pill.live { color: #4caf50; border-color: #4caf50; }
 .toolbar { display: flex; gap: 8px; padding: 8px 12px; align-items: center; flex-wrap: wrap; }
-input[type=text], select { background: rgba(127,127,127,.12); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font-size: 13px; font-family: inherit; }
-input[type=text]:focus { outline: 1px solid var(--accent); }
+input[type=text], input[type=password], select { background: rgba(127,127,127,.12); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font-size: 13px; font-family: inherit; }
+input[type=text]:focus, input[type=password]:focus { outline: 1px solid var(--accent); }
 #q { width: 260px; }
 .chip { border: 1px solid var(--border); background: transparent; color: var(--fg); border-radius: 12px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
 .chip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
@@ -1358,6 +1694,15 @@ table.hist tr.link:hover td { background: rgba(127,127,127,.08); }
 #ovimg { margin: auto; max-width: 90%; max-height: 90%; }
 .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%; animation: sp 0.8s linear infinite; vertical-align: -2px; }
 @keyframes sp { to { transform: rotate(360deg); } }
+.dims { color: var(--muted); font-size: 11px; height: 14px; margin-top: 1px; white-space: nowrap; overflow: hidden; }
+#upState { font-size: 12px; color: var(--muted); white-space: nowrap; }
+#upState .bar { display: inline-block; width: 80px; height: 6px; margin: 0 0 1px 6px; vertical-align: middle; }
+a.lnk { color: var(--accent); cursor: pointer; text-decoration: underline; font-size: 11px; }
+table.hist td.act { white-space: nowrap; text-align: right; }
+#confirm { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; z-index: 40; align-items: center; justify-content: center; }
+#confirm .box { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 18px 20px; max-width: 420px; width: calc(100% - 40px); box-shadow: 0 4px 24px rgba(0,0,0,.5); }
+#confirm .box p { margin: 0 0 16px 0; line-height: 1.5; font-size: 14px; word-break: break-word; }
+#confirm .box .row { justify-content: flex-end; margin: 0; }
 </style></head>
 <body>
 <div id="app">
@@ -1373,10 +1718,11 @@ table.hist tr.link:hover td { background: rgba(127,127,127,.08); }
     </nav>
     <span class="spacer"></span>
     <span id="scanState" class="count"></span>
+    <span id="upState"></span>
     <span id="pill" title="Printer status">Printer: not set</span>
   </header>
   <div class="toolbar" id="toolbar">
-    <input type="text" id="q" placeholder="Search file names and folders">
+    <input type="text" id="q" placeholder="Search file names and folders  ( / )">
     <button class="chip on" data-f="all">All</button>
     <button class="chip" data-f="stl">STL</button>
     <button class="chip" data-f="3mf">3MF</button>
@@ -1386,6 +1732,7 @@ table.hist tr.link:hover td { background: rgba(127,127,127,.08); }
       <option value="name">Name</option>
       <option value="size">Biggest first</option>
       <option value="folder">Folder</option>
+      <option value="printed">Last printed</option>
     </select>
     <span class="spacer"></span>
     <span class="count" id="count"></span>
@@ -1400,11 +1747,17 @@ table.hist tr.link:hover td { background: rgba(127,127,127,.08); }
     <button class="btn ghost" id="ovreveal">Show in folder</button>
     <button class="btn ghost" id="ovcopy">Copy path</button>
     <button class="btn" id="ovorca">Open in Orca</button>
+    <button class="btn ghost" id="ovsend" style="display:none" title="Copy this G-code file to the printer without printing">Send to printer</button>
+    <button class="btn" id="ovsendprint" style="display:none" title="Copy this G-code file to the printer, then ask before printing">Send &amp; print</button>
     <button class="btn ghost" id="ovclose">Close</button>
   </div>
   <div id="ovbody"><canvas id="gl"></canvas><img id="ovimg" style="display:none"><div id="ovmsg"></div><div id="ovinfo"></div></div>
 </div></div>
 <div id="toast"></div>
+<div id="confirm" role="dialog" aria-modal="true"><div class="box">
+  <p id="cfmsg"></p>
+  <div class="row"><button class="btn ghost" id="cfno">Cancel</button><button class="btn" id="cfyes">Start print</button></div>
+</div></div>
 
 <script>
 "use strict";
@@ -1417,9 +1770,22 @@ function fmtDateTime(s) { if (!s) return ''; const d = new Date(s * 1000); retur
 function fmtDur(sec) { sec = Math.round(sec || 0); const h = Math.floor(sec/3600), m = Math.floor((sec%3600)/60); return h ? `${h}h ${m}m` : `${m}m`; }
 function baseName(p) { return String(p).split(/[\\/]/).pop(); }
 function stem(n) { return n.replace(/\.[^.]+$/, '').toLowerCase(); }
+// "Benchy_plate_1_PLA_1h23m.gcode" -> "benchy": drops extensions and the bits Orca adds
+// (plate number, filament type, print time, layer height) so history names match model files.
+const ORCA_TAIL = /[ _.-](?:plate[ _-]?\d+|\d+(?:\.\d+)?mm|(?=\d)(?:\d+d)?(?:\d+h)?(?:\d+m)?(?:\d+s)?|pla\+?|petg|pet|abs|asa|tpu|pa|pc|pva|hips|pla-cf|petg-cf|pa-cf|silk|matte)$/i;
+function looseStem(name) {
+  let n = baseName(name).toLowerCase();
+  while (/\.(gcode|gco|g|3mf|stl)$/.test(n)) n = n.replace(/\.(gcode|gco|g|3mf|stl)$/, '');
+  for (let i = 0; i < 8; i++) { const m = n.replace(ORCA_TAIL, ''); if (m === n || !m) break; n = m; }
+  return n.replace(/[\s_.-]+/g, ' ').trim();
+}
+function dimsText(k) {
+  const d = (S.info[k] || {}).dims;
+  return d ? d.map(v => (+v).toFixed(v < 10 ? 1 : 0)).join(' × ') + ' mm' : '';
+}
 
 const S = {
-  settings: {folders: [], favorites: [], printer_ip: '', stl_thumbs: true, sort: 'newest'},
+  settings: {folders: [], favorites: [], printer_ip: '', moonraker_api_key: '', stl_thumbs: true, sort: 'newest'},
   storage: '', version: '', sugg: null,
   files: [], byKey: {}, scanning: false, scanned: false, truncated: false,
   pending: null, pendingByKey: null, lastScanAt: 0,
@@ -1427,6 +1793,7 @@ const S = {
   thumbs: {}, info: {}, thumbAsked: new Set(), thumbWait: [], thumbInFlight: 0,
   renderQueue: [], renderBusy: false,
   printer: null, history: null, lastPrinterAsk: 0, lastHistoryAsk: 0,
+  hthumbs: {}, hthumbAsked: new Set(), upload: null, wasBusy: false, matchIdx: null, lpCache: null,
   meshes: {}, reqSeq: 1, current: null, missingFolder: null,
 };
 let favSet = new Set();
@@ -1474,15 +1841,41 @@ function handle(it) {
       setScanState(); render(); break;
     case 'thumb':
       S.thumbInFlight = Math.max(0, S.thumbInFlight - 1);
-      if (it.info) S.info[it.k] = it.info;
+      if (it.info) { S.info[it.k] = it.info; updateDims(it.k); }
       if (it.url) setThumb(it.k, it.url);
       else if (it.cloud) { setThumbState(it.k, 'cloud'); }
       else if (it.render && S.settings.stl_thumbs) { S.renderQueue.push(it.k); pumpRender(); }
       else { S.thumbs[it.k] = 'none'; }
       break;
     case 'mesh_begin': case 'mesh_chunk': case 'mesh_done': case 'mesh_error': meshMsg(it); break;
-    case 'printer': S.printer = it; updatePill(); if (S.view === 'printer') render(); break;
-    case 'history': S.history = it; if (S.view === 'recent') render(); break;
+    case 'printer': {
+      S.printer = it; updatePill(); updateOvButtons();
+      const busy = printerBusy();
+      if (S.view === 'printer' || (S.view === 'recent' && busy !== S.wasBusy)) render();
+      S.wasBusy = busy; break;
+    }
+    case 'history': {
+      S.history = it;
+      if (it.ok) {
+        const keys = [...new Set(it.jobs.map(j => j.hk).filter(k => k && !S.hthumbs[k] && !S.hthumbAsked.has(k)))];
+        if (keys.length) { keys.forEach(k => S.hthumbAsked.add(k)); send({type: 'printer_thumbs', keys}); schedulePoll(150); }
+      }
+      if (S.view === 'recent' || ((S.view === 'all' || S.view === 'fav') && S.settings.sort === 'printed')) render();
+      break;
+    }
+    case 'hthumb':
+      S.hthumbs[it.k] = it.url || 'none';
+      if (it.url) document.querySelectorAll(`[data-hk="${it.k}"]`).forEach(el => { el.innerHTML = `<img src="${it.url}" alt="">`; });
+      else if (S.view === 'recent') renderSoon();   // no printer picture: show the library one instead
+      break;
+    case 'upload_progress': S.upload = it; showUpload(); updateOvButtons(); break;
+    case 'upload_done':
+      S.upload = null; showUpload(); updateOvButtons();
+      if (!it.ok) { toast(it.text || 'Sending to the printer failed.', 'warn'); break; }
+      if (it.print) askStart(it.remote, `${it.name} is on the printer.`);
+      else toast(`Sent ${it.name} to the printer. Start it from the printer's screen or "Recently printed".`, 'ok');
+      break;
+    case 'print_started': askPrinter(true); break;
     case 'picked':
       if (it.error) toast('The folder picker could not open: ' + it.error, 'warn');
       else if (it.path) send({type: 'add_folder', path: it.path});
@@ -1747,6 +2140,7 @@ function pumpRender() {
     if (pos && pos.length) {
       try {
         thumbViewer.setAngle(-Math.PI / 4 - 0.3, 0.5); thumbViewer.setMesh(pos); thumbViewer.draw();
+        saveDims(k, thumbViewer.size);
         const url = thumbCanvas.toDataURL('image/png');
         setThumb(k, url); send({type: 'save_thumb', k, url});
       } catch (e) { S.thumbs[k] = 'none'; }
@@ -1764,7 +2158,7 @@ function openFile(f) {
   document.getElementById('overlay').style.display = 'block';
   document.getElementById('ovtitle').textContent = f.n;
   document.getElementById('ovtitle').title = f.p;
-  updateOvStar();
+  updateOvStar(); updateOvButtons();
   const canvas = document.getElementById('gl'), img = document.getElementById('ovimg'), info = document.getElementById('ovinfo');
   info.textContent = '';
   if (f.t === 'gcode') {
@@ -1793,11 +2187,69 @@ function openFile(f) {
     if (!pos) { ovMsg(esc(err || 'Could not open this model.')); return; }
     ovMsg('');
     viewer.setMesh(pos);
+    saveDims(f.k, viewer.size);
     const sz = viewer.size.map(v => v.toFixed(1)).join(' × ');
     info.textContent = `${sz} mm · ${Math.round(viewer.tris).toLocaleString()} triangles · drag to turn, right-drag to move, scroll to zoom, double-click to reset` + (note ? ' · ' + note : '');
   });
   S.currentReq = req;
 }
+// Model size from the 3D view: shown on cards and kept with the thumbnail cache.
+function saveDims(k, size) {
+  if (!k || !size || size.length !== 3 || !size.every(v => isFinite(v) && v >= 0)) return;
+  const dims = size.map(v => Math.round(v * 10) / 10);
+  const old = (S.info[k] || {}).dims;
+  if (old && old.every((v, i) => v === dims[i])) return;
+  S.info[k] = Object.assign({}, S.info[k] || {}, {dims});
+  updateDims(k); send({type: 'save_dims', k, dims});
+}
+function updateDims(k) { const t = dimsText(k); document.querySelectorAll(`[data-dk="${k}"]`).forEach(el => { el.textContent = t; }); }
+
+// ---------------- sending to the printer ----------------
+function printerBusy() { const p = S.printer; return !!(p && p.ok && (p.state === 'printing' || p.state === 'paused')); }
+function updateOvButtons() {
+  const f = S.current, a = document.getElementById('ovsend'), b = document.getElementById('ovsendprint');
+  const show = !!(f && f.t === 'gcode' && S.settings.printer_ip);
+  a.style.display = b.style.display = show ? '' : 'none';
+  if (!show) return;
+  const busy = printerBusy(), up = !!S.upload;
+  a.disabled = b.disabled = busy || up;
+  const why = busy ? 'The printer is busy printing.' : (up ? 'A file is being sent to the printer.' : '');
+  a.title = why || 'Copy this G-code file to the printer without printing';
+  b.title = why || 'Copy this G-code file to the printer, then ask before printing';
+}
+function sendToPrinter(f, thenPrint) {
+  if (!f || S.upload) return;
+  S.upload = {name: f.n, sent: 0, total: f.s}; showUpload(); updateOvButtons();
+  send({type: 'upload', path: f.p, print: !!thenPrint}); schedulePoll(150);
+}
+function showUpload() {
+  const el = document.getElementById('upState'), u = S.upload;
+  if (!u) { el.innerHTML = ''; return; }
+  const pct = u.total ? Math.min(100, Math.round(100 * u.sent / u.total)) : 0;
+  el.innerHTML = `<span class="spin"></span> Sending ${esc(u.name)}… ${pct}%<span class="bar"><div style="width:${pct}%"></div></span>`;
+}
+// The only way a print starts: you press "Start print" in this dialog, then Python checks the printer is idle.
+function askStart(filename, intro) {
+  if (!filename) return;
+  showConfirm((intro ? intro + ' ' : '') + `Start printing ${baseName(filename)} now? Make sure the bed is clear.`, () => {
+    send({type: 'start_print', filename}); toast('Asking the printer to start…'); schedulePoll(150);
+  });
+}
+let confirmOk = null;
+function showConfirm(text, onOk) {
+  confirmOk = onOk;
+  document.getElementById('cfmsg').textContent = text;
+  document.getElementById('confirm').style.display = 'flex';
+  document.getElementById('cfno').focus();
+}
+function closeConfirm() { confirmOk = null; document.getElementById('confirm').style.display = 'none'; }
+function confirmOpen() { return document.getElementById('confirm').style.display === 'flex'; }
+document.getElementById('cfno').onclick = closeConfirm;
+document.getElementById('cfyes').onclick = () => { const ok = confirmOk; closeConfirm(); if (ok) ok(); };
+document.getElementById('confirm').addEventListener('mousedown', e => { if (e.target.id === 'confirm') closeConfirm(); });
+document.getElementById('ovsend').onclick = () => sendToPrinter(S.current, false);
+document.getElementById('ovsendprint').onclick = () => sendToPrinter(S.current, true);
+
 function closeOverlay() { cancelMesh(S.currentReq); document.getElementById('overlay').style.display = 'none'; S.current = null; S.currentReq = 0; }
 function updateOvStar() {
   const b = document.getElementById('ovstar'); if (!S.current) return;
@@ -1805,7 +2257,24 @@ function updateOvStar() {
 }
 document.getElementById('ovclose').onclick = closeOverlay;
 document.getElementById('overlay').addEventListener('mousedown', e => { if (e.target.id === 'overlay') closeOverlay(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeOverlay(); });
+function overlayOpen() { return document.getElementById('overlay').style.display === 'block'; }
+document.addEventListener('keydown', e => {
+  const tag = (e.target && e.target.tagName) || '', typing = /^(INPUT|TEXTAREA|SELECT)$/.test(tag);
+  if (e.key === 'Escape') {
+    if (confirmOpen()) closeConfirm();
+    else if (overlayOpen()) closeOverlay();
+    else if (S.q || e.target.id === 'q') { const q = document.getElementById('q'); q.value = ''; S.q = ''; q.blur(); S.shown = 240; render(); }
+    return;
+  }
+  if (confirmOpen() || overlayOpen()) return;
+  const find = (e.key === 'f' || e.key === 'F') && (e.ctrlKey || e.metaKey) && !e.altKey;
+  const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey;
+  if ((find && (!typing || e.target.id === 'q')) || (slash && !typing)) {
+    e.preventDefault();
+    if (S.view !== 'all' && S.view !== 'fav') { S.view = 'all'; S.shown = 240; render(); }
+    const q = document.getElementById('q'); q.focus(); q.select();
+  }
+});
 document.getElementById('ovstar').onclick = () => { if (S.current) toggleFav(S.current.p); };
 document.getElementById('ovreveal').onclick = () => { if (S.current) send({type: 'reveal', path: S.current.p}); };
 document.getElementById('ovorca').onclick = () => { if (S.current) send({type: 'open_orca', path: S.current.p}); };
@@ -1837,6 +2306,11 @@ function visibleFiles() {
   else if (sort === 'name') list.sort((a, b) => a.n.localeCompare(b.n, undefined, {numeric: true, sensitivity: 'base'}));
   else if (sort === 'size') list.sort((a, b) => b.s - a.s);
   else if (sort === 'folder') list.sort((a, b) => (a.d || '').localeCompare(b.d || '') || a.n.localeCompare(b.n));
+  else if (sort === 'printed') {
+    const lp = lastPrinted();
+    if (!S.history && S.settings.printer_ip) askHistory(false);
+    list.sort((a, b) => (lp[b.k] || 0) - (lp[a.k] || 0) || b.m - a.m);
+  }
   return list;
 }
 
@@ -1867,7 +2341,8 @@ function render() {
       <span class="badge">${f.t === 'gcode' ? 'G-code' : f.t.toUpperCase()}</span>
       <button class="star ${fav ? 'on' : ''}" data-star="${f.k}" title="${fav ? 'Remove from favorites' : 'Add to favorites'}">${fav ? '★' : '☆'}</button>
       <div class="meta"><div class="name" title="${esc(f.p)}">${esc(f.n)}</div>
-      <div class="sub">${esc(f.d || baseName(f.r))} · ${fmtSize(f.s)} · ${fmtDate(f.m)}</div></div></div>`;
+      <div class="sub">${esc(f.d || baseName(f.r))} · ${fmtSize(f.s)} · ${fmtDate(f.m)}</div>
+      <div class="dims" data-dk="${f.k}">${dimsText(f.k)}</div></div></div>`;
   }
   html += '</div>';
   if (list.length > shown.length) html += `<div style="text-align:center;margin:14px"><button class="btn ghost" id="more">Show more (${(list.length - shown.length).toLocaleString()} left)</button></div>`;
@@ -1926,6 +2401,9 @@ function renderSettings(main) {
       <div class="muted">Your AD5X's address, the same one Orca uses. Recently printed and Printer status work once ZMOD is installed.</div>
       <div class="row"><input type="text" id="ip" value="${esc(s.printer_ip)}" placeholder="for example 192.168.0.50" style="width:220px">
       <button class="btn" id="saveIp">Save</button><button class="btn ghost" id="testIp">Test connection</button><span id="ipres" class="muted"></span></div>
+      <div class="muted" style="margin-top:10px">Moonraker API key (optional). Only needed if you turned on a login for Moonraker; most ZMOD setups leave this empty.</div>
+      <div class="row"><input type="password" id="apiKey" value="${esc(s.moonraker_api_key || '')}" placeholder="leave empty if not needed" style="width:300px" autocomplete="off">
+      <button class="btn ghost" id="saveKey">Save key</button></div>
     </div>
     <div class="panel"><h4>Thumbnails</h4>
       <div class="row"><label><input type="checkbox" id="stlThumbs" ${s.stl_thumbs ? 'checked' : ''}> Draw thumbnails for STL files (and 3MF files without a picture)</label></div>
@@ -1942,18 +2420,43 @@ function renderSettings(main) {
     document.getElementById('ipres').innerHTML = '<span class="spin"></span> Testing…';
     S.testingIp = true; setTimeout(() => askPrinter(true), 400);
   };
+  document.getElementById('saveKey').onclick = () => { send({type: 'set_option', key: 'moonraker_api_key', value: document.getElementById('apiKey').value}); toast('Saved.', 'ok'); setTimeout(() => askPrinter(true), 400); };
   document.getElementById('stlThumbs').onchange = e => send({type: 'set_option', key: 'stl_thumbs', value: e.target.checked});
   document.getElementById('clearThumbs').onclick = () => { S.thumbs = {}; S.thumbAsked = new Set(); S.thumbWait = []; S.thumbInFlight = 0; S.renderQueue = []; send({type: 'clear_thumbs'}); };
 }
 
-function matchFile(name) {
-  const b = baseName(name).toLowerCase(), st = stem(b);
-  let best = null;
+// Lookup tables from file name to library file, rebuilt when the file list changes.
+function matchIndex() {
+  const m = S.matchIdx;
+  if (m && m.files === S.files && m.len === S.files.length) return m;
+  const rank = {gcode: 0, '3mf': 1, stl: 2};
+  const better = (a, b) => !a || rank[b.t] < rank[a.t] || (rank[b.t] === rank[a.t] && b.m > a.m);
+  const idx = {files: S.files, len: S.files.length, name: {}, stem: {}, loose: {}};
   for (const f of S.files) {
-    if (f.n.toLowerCase() === b) return f;
-    if (!best && stem(f.n) === st) best = f;
+    const n = f.n.toLowerCase(), st = stem(n), ls = looseStem(n);
+    if (!idx.name[n]) idx.name[n] = f;
+    if (!idx.stem[st]) idx.stem[st] = f;
+    if (ls && better(idx.loose[ls], f)) idx.loose[ls] = f;
   }
-  return best;
+  return (S.matchIdx = idx);
+}
+// A printed file's match in the library: same name, then same name without extension,
+// then the same model name once Orca's extras are dropped (G-code first, then 3MF, then STL).
+function matchFile(name) {
+  const idx = matchIndex(), b = baseName(name).toLowerCase();
+  return idx.name[b] || idx.stem[stem(b)] || idx.loose[looseStem(b)] || null;
+}
+// file key -> when it was last printed (from the printer's history)
+function lastPrinted() {
+  const h = S.history, idx = matchIndex(), c = S.lpCache;
+  if (c && c.h === h && c.idx === idx) return c.map;
+  const map = {};
+  if (h && h.ok) for (const j of h.jobs) {
+    const f = matchFile(j.file), t = j.end || j.start || 0;
+    if (f && t > (map[f.k] || 0)) map[f.k] = t;
+  }
+  S.lpCache = {h, idx, map};
+  return map;
 }
 function renderRecent(main) {
   const h = S.history;
@@ -1961,18 +2464,29 @@ function renderRecent(main) {
   if (!h) { main.innerHTML = '<div class="empty"><span class="spin"></span> Asking the printer…</div>'; askHistory(true); return; }
   if (!h.ok) { main.innerHTML = `<div class="empty"><h3>Recently printed</h3>${esc(h.text)}<div class="row" style="margin-top:10px"><button class="btn ghost" id="retry">Try again</button></div></div>`; document.getElementById('retry').onclick = () => { S.history = null; render(); }; return; }
   if (!h.jobs.length) { main.innerHTML = '<div class="empty">The printer has no print history yet.</div>'; return; }
-  let html = '<table class="hist"><tr><th></th><th>File</th><th>Result</th><th>Finished</th><th>Print time</th><th>Filament</th></tr>';
+  const busy = printerBusy();
+  let html = '<table class="hist"><tr><th></th><th>File</th><th>Result</th><th>Finished</th><th>Print time</th><th>Filament</th><th></th></tr>';
   h.jobs.forEach((j, i) => {
-    const f = matchFile(j.file); const t = f && S.thumbs[f.k];
-    if (f && !t) askThumb(f.k);
-    const label = {completed: 'Completed', cancelled: 'Cancelled', error: 'Error', in_progress: 'Printing', klippy_shutdown: 'Stopped', klippy_disconnect: 'Disconnected', server_exit: 'Interrupted'}[j.status] || j.status;
-    html += `<tr class="${f ? 'link' : ''}" data-j="${i}"><td><div class="hthumb" ${f ? `data-k="${f.k}"` : ''}>${t && t !== 'none' && t !== 'cloud' ? `<img src="${t}">` : ''}</div></td>
-      <td>${esc(baseName(j.file))}${f ? '' : '<div class="muted" style="font-size:11px">not in your library folders</div>'}</td>
+    const f = matchFile(j.file); const lt = f && S.thumbs[f.k]; const ht = j.hk && S.hthumbs[j.hk];
+    if (f && !lt) askThumb(f.k);
+    let img = '';
+    if (ht && ht !== 'none') img = `<img src="${ht}" alt="">`;
+    else if (lt && lt !== 'none' && lt !== 'cloud') img = `<img src="${lt}" alt="">`;
+    // The printer's own picture wins; until it arrives the library file's thumbnail stands in.
+    const tattr = j.hk && !ht ? `data-hk="${j.hk}"` : (f && !img ? `data-k="${f.k}"` : '');
+    const label = {completed: 'Completed', cancelled: 'Cancelled', error: 'Error', in_progress: 'Printing', printing: 'Printing', klippy_shutdown: 'Stopped', klippy_disconnect: 'Disconnected', server_exit: 'Interrupted'}[j.status] || j.status;
+    const again = j.exists ? `<button class="btn ghost" data-again="${i}" ${busy ? 'disabled title="The printer is busy printing."' : 'title="Print this file again from the printer"'}>Print again</button>` : '';
+    html += `<tr class="${f ? 'link' : ''}" data-j="${i}"><td><div class="hthumb" ${tattr}>${img}</div></td>
+      <td>${esc(baseName(j.file))}${f ? `<div><a class="lnk" data-show="${i}" title="${esc(f.p)}">Show in library</a></div>` : '<div class="muted" style="font-size:11px">not in your library folders</div>'}</td>
       <td><span class="st ${esc(j.status)}">${esc(label)}</span></td><td>${fmtDateTime(j.end || j.start)}</td><td>${fmtDur(j.duration)}</td>
-      <td>${j.filament ? (j.filament / 1000).toFixed(1) + ' m' : ''}</td></tr>`;
+      <td>${j.filament ? (j.filament / 1000).toFixed(1) + ' m' : ''}</td><td class="act">${again}</td></tr>`;
   });
   main.innerHTML = html + '</table>';
   main.querySelectorAll('tr.link').forEach(tr => tr.onclick = () => { const f = matchFile(h.jobs[+tr.dataset.j].file); if (f) openFile(f); });
+  main.querySelectorAll('[data-again]').forEach(b => b.onclick = e => {
+    e.stopPropagation(); if (printerBusy()) return;
+    askStart(h.jobs[+b.dataset.again].file);
+  });
 }
 
 function renderPrinter(main) {
