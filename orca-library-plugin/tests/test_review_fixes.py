@@ -199,5 +199,110 @@ class TestOneWorkerPerQueue(V2Case):
         self.assertEqual(len(alive), 1)
 
 
+class TestSuperviseStartsWithoutLock(V2Case):
+    def test_worker_thread_start_runs_without_the_lock(self):
+        e = self.new_engine(start=False)
+        real_thread = self.lib.threading.Thread
+        held = {}
+
+        class Probe(real_thread):
+            def start(self):
+                if self.name.startswith("library-") and self.name != "library-supervisor":
+                    got = []
+
+                    def try_lock():
+                        ok = e.lock.acquire(timeout=1.0)
+                        got.append(ok)
+                        if ok:
+                            e.lock.release()
+
+                    t = real_thread(target=try_lock)
+                    t.start()
+                    t.join()
+                    held[self.name] = not (got and got[0])
+                return super().start()
+
+        with mock.patch.object(self.lib.threading, "Thread", Probe):
+            e.start()
+            end = time.time() + 5
+            while len(held) < 4:
+                self.assertLess(time.time(), end, "workers never started: %r" % held)
+                time.sleep(0.01)
+        self.assertEqual(held, {n: False for n in held}, "Thread.start() ran with the lock held")
+        items = self.send({"type": "add_folder", "path": self.root}, engine=e)
+        self.assertTrue(of_type(items, "scan_done"), items)
+
+    def test_start_failure_is_surfaced(self):
+        e = self.new_engine(start=False)
+        real_thread = self.lib.threading.Thread
+
+        class Refuse(real_thread):
+            def start(self):
+                if self.name == "library-bulk":
+                    raise RuntimeError("can't start new thread")
+                return super().start()
+
+        with mock.patch.object(self.lib.threading, "Thread", Refuse):
+            e.start()
+            end = time.time() + 5
+            while "library-bulk" not in e.start_error:
+                self.assertLess(time.time(), end, "start_error never set")
+                time.sleep(0.01)
+        e.stop.set()
+
+
+class TestHelloDropsOldMeshItems(V2Case):
+    def test_queued_mesh_items_are_dropped_on_hello(self):
+        e = self.engine
+        e.emit({"type": "mesh_begin", "req": 5, "kind": "stl", "chunks": 1, "bytes": 1})
+        e.emit({"type": "notice", "level": "ok", "text": "keep me"})
+        e.emit({"type": "mesh_chunk", "req": 5, "i": 0, "b64": ""})
+        e.emit({"type": "mesh_done", "req": 5})
+        e.handle({"type": "hello"})
+        items = list(e.out)
+        self.assertFalse([i for i in items if i["type"].startswith("mesh_")], items)
+        self.assertTrue([i for i in items if i.get("text") == "keep me"], items)
+
+
+class TestScanErrorStillSendsScanDone(V2Case):
+    def test_scan_that_raises_sends_scan_done_and_error(self):
+        self.add_root()
+        real_walk = self.lib.walk_files
+
+        def broken_walk(root):
+            for n, item in enumerate(real_walk(root)):
+                if n == 1:
+                    raise RuntimeError("disk went away")
+                yield item
+
+        with mock.patch.object(self.lib, "walk_files", broken_walk):
+            items = self.send({"type": "rescan"})
+        begins, dones = of_type(items, "scan_begin"), of_type(items, "scan_done")
+        self.assertEqual(len(begins), 1, items)
+        self.assertEqual(len(dones), 1, items)
+        self.assertFalse(dones[0]["truncated"])
+        found = sum(len(i["files"]) for i in of_type(items, "scan_files"))
+        self.assertLessEqual(found, dones[0]["count"])
+        self.assertTrue([i for i in of_type(items, "error") if i.get("job") == "scan"], items)
+        self.assertFalse(self.engine.scan_running)
+        self.assertEqual(self.engine.scans_pending, 0)
+        items = self.send({"type": "rescan"})  # and the next scan works again
+        self.assertEqual(len(of_type(items, "scan_done")), 1, items)
+
+
+class TestOpenInOrcaNotice(V2Case):
+    def test_notice_points_at_the_single_instance_setting(self):
+        self.add_root()
+        exe = fixtures.write(os.path.join(self.tmp, "pf", "OrcaSlicer", "orca-slicer.exe"), b"")
+        with mock.patch.dict(os.environ, {"ProgramFiles": os.path.join(self.tmp, "pf")}), \
+                mock.patch.object(self.lib.subprocess, "Popen") as popen:
+            items = self.send({"type": "open_orca", "path": self.p["bin_stl"]})
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args[0][0][0], exe)
+        texts = [i["text"] for i in of_type(items, "notice")]
+        self.assertTrue(any("Allow only one OrcaSlicer instance" in t for t in texts), texts)
+        self.assertFalse(any("tell Claude" in t for t in texts), texts)
+
+
 if __name__ == "__main__":
     unittest.main()

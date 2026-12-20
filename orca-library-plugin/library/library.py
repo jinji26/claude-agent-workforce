@@ -560,7 +560,8 @@ class Engine:
 
     # ---- plumbing
     def emit(self, item):
-        self.out.append(item)
+        with self.lock:               # reentrant: callers may already hold it
+            self.out.append(item)
 
     @staticmethod
     def item_size(it):
@@ -685,12 +686,16 @@ class Engine:
                         # finishing its last job: never two workers on one queue at once.
                         waiting_for_old = waiting_for_old or any(s is not stop for _t, s in alive)
                         continue
-                    try:
-                        t = threading.Thread(target=self.loop, args=(q, stop), name=name, daemon=True)
-                        t.start()
-                        alive.append((t, stop))
-                    except Exception as e:  # noqa: BLE001
-                        self.start_error = "Could not start background work (%s): %s" % (name, e)
+                # Start the thread without holding the lock (Thread.start() waits for the new
+                # thread). Only this supervisor starts workers, so the queue is still ours alone.
+                try:
+                    t = threading.Thread(target=self.loop, args=(q, stop), name=name, daemon=True)
+                    t.start()
+                except Exception as e:  # noqa: BLE001
+                    self.start_error = "Could not start background work (%s): %s" % (name, e)
+                    continue
+                with self.lock:
+                    self.worker_threads.setdefault(name, []).append((t, stop))
             with self.lock:
                 self.workers = {n: ts[-1][0] for n, ts in self.worker_threads.items() if ts}
             stop.wait(0.05 if waiting_for_old else 2.0)
@@ -968,7 +973,8 @@ class Engine:
         if exe:
             subprocess.Popen([exe, os.path.normpath(path)])
             self.emit({"type": "notice", "level": "ok",
-                       "text": "Sent %s to Orca. If a second Orca window opened, tell Claude." % os.path.basename(path)})
+                       "text": ("Sent %s to Orca. If a second Orca window opened, turn on Preferences > General > "
+                                "Allow only one OrcaSlicer instance.") % os.path.basename(path)})
         elif os.name == "nt":
             os.startfile(os.path.normpath(path))  # noqa: S606
             self.emit({"type": "notice", "level": "info",
@@ -990,6 +996,9 @@ class Engine:
             with self.lock:
                 if not state["finished"]:   # stopped early: _scan didn't get to finish_scan
                     self.finish_scan_locked()
+                    # Same step as finish_scan_locked: the page stops "Looking for files…"
+                    # and its auto-rescan works again.
+                    self.emit({"type": "scan_done", "count": state.get("found", 0), "truncated": False})
 
     def finish_scan_locked(self):
         """Mark the scan as over. Called with the lock held, in the same step that sends
@@ -1041,6 +1050,7 @@ class Engine:
                     e = {"p": full, "n": fn, "t": kind, "s": st.st_size, "m": int(st.st_mtime),
                          "r": root, "d": rel, "k": file_key(full, st)}
                     files.append(e)
+                    state["found"] = len(files)
                     batch.append(e)
                     if len(batch) >= 400:
                         self.send_scan_batch(batch)
@@ -1567,6 +1577,12 @@ class Engine:
             with self.lock:
                 # A (re)loaded page starts its own mesh req ids: forget the old page's.
                 self.page_gen += 1
+                # Mesh replies still waiting to be sent belong to the old page: drop them.
+                # (emit() takes this lock too, so nothing is added or lost meanwhile.)
+                kept = [it for it in self.out if not str(it.get("type", "")).startswith("mesh_")]
+                if len(kept) != len(self.out):
+                    self.out.clear()
+                    self.out.extend(kept)
                 self.readers.clear()
                 self.mesh_cancelled.clear()
                 self.view_req = 0
@@ -1845,8 +1861,9 @@ const S = {
   renderQueue: [], renderBusy: false,
   printer: null, history: null, lastPrinterAsk: 0, lastHistoryAsk: 0,
   hthumbs: {}, hthumbAsked: new Set(), upload: null, wasBusy: false, matchIdx: null, lpCache: null,
-  // mesh req ids start from the clock, so they never repeat an earlier page's ids
-  meshes: {}, reqSeq: Date.now() * 1000 + Math.floor(Math.random() * 1000), current: null, missingFolder: null,
+  // mesh req ids start from the clock, so they rarely repeat an earlier page's ids (Python also
+  // counts pages), and stay below 2^31 in case Orca's bridge carries numbers as 32-bit ints
+  meshes: {}, reqSeq: (Date.now() % 1000000000) + Math.floor(Math.random() * 1000000) + 1, current: null, missingFolder: null,
 };
 let favSet = new Set();
 
@@ -1924,7 +1941,12 @@ function handle(it) {
     case 'upload_done':
       S.upload = null; showUpload(); updateOvButtons();
       if (!it.ok) { toast(it.text || 'Sending to the printer failed.', 'warn'); break; }
-      if (it.print) askStart(it.remote, `${it.name} is on the printer.`);
+      if (it.print) {
+        // Never queue this one behind an open dialog: it could pop up under the pointer right
+        // after a click on that dialog. Point at Print again instead.
+        if (!askStart(it.remote, `${it.name} is on the printer.`))
+          toast(`${it.name} is on the printer. To print it, use Print again in Recently printed.`, 'ok');
+      }
       else toast(`Sent ${it.name} to the printer. Start it from the printer's screen or "Recently printed".`, 'ok');
       break;
     case 'print_started': askPrinter(true); break;
@@ -2003,6 +2025,7 @@ function setThumb(k, url) {
 
 // ---------------- mesh transport ----------------
 function requestMesh(path, purpose, cb) {
+  if (S.reqSeq >= 2147483647) S.reqSeq = 1;   // wrap before 2^31 - 1 (never in practice)
   const req = S.reqSeq++;
   S.meshes[req] = {purpose, cb, parts: [], n: 0, kind: '', got: 0, note: ''};
   send({type: 'mesh', path, req, purpose});
@@ -2281,20 +2304,26 @@ function showUpload() {
   el.innerHTML = `<span class="spin"></span> Sending ${esc(u.name)}… ${pct}%<span class="bar"><div style="width:${pct}%"></div></span>`;
 }
 // The only way a print starts: you press "Start print" in this dialog, then Python checks the printer is idle.
+// A print dialog is never queued behind another one (it would pop up right where you just clicked):
+// returns false if it couldn't be shown now.
 function askStart(filename, intro) {
-  if (!filename) return;
-  showConfirm((intro ? intro + ' ' : '') + `Start printing ${baseName(filename)} now? Make sure the bed is clear.`, () => {
+  if (!filename) return true;
+  return showConfirm((intro ? intro + ' ' : '') + `Start printing ${baseName(filename)} now? Make sure the bed is clear.`, () => {
     send({type: 'start_print', filename}); toast('Asking the printer to start…'); schedulePoll(150);
-  });
+  }, {noQueue: true});
 }
 let confirmOk = null;
-const confirmQueue = [];   // dialogs asked for while one is open: shown in turn, never swapped in
-function showConfirm(text, onOk) {
-  if (confirmOpen()) { confirmQueue.push([text, onOk]); return; }
+const confirmQueue = [];   // non-print dialogs asked for while one is open: shown in turn, never swapped in
+function showConfirm(text, onOk, opts) {
+  if (confirmOpen()) {
+    if (opts && opts.noQueue) return false;
+    confirmQueue.push([text, onOk]); return true;
+  }
   confirmOk = onOk;
   document.getElementById('cfmsg').textContent = text;
   document.getElementById('confirm').style.display = 'flex';
   document.getElementById('cfno').focus();
+  return true;
 }
 function closeConfirm() {
   confirmOk = null; document.getElementById('confirm').style.display = 'none';
